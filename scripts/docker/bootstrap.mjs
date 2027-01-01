@@ -123,10 +123,10 @@ async function main() {
   await waitForTcp("ollama", 11434, "Ollama");
 
   log("Applying Prisma schema (db push)…");
-  run("npx", ["prisma", "db", "push"]);
+  run("node_modules/.bin/prisma", ["db", "push"]);
 
   log("Ensuring pgvector column…");
-  run("npx", ["prisma", "db", "execute", "--file", "scripts/add-vector-embedding.sql"]);
+  run("node_modules/.bin/prisma", ["db", "execute", "--file", "scripts/add-vector-embedding.sql"]);
 
   // Workspaces are created for the signed-in user by listWorkspaces().
   // Never run the destructive demo seed during an install or upgrade.

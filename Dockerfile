@@ -36,7 +36,9 @@ COPY prisma ./prisma
 COPY prisma.config.ts ./
 COPY scripts ./scripts
 # Generate the client, then drop build-only tools (esbuild, test runners) from the shipped image.
-RUN npx prisma generate && npm prune --omit=dev
+# npm itself goes too: bootstrap does not use it, and its bundled packages would need patching.
+RUN npx prisma generate && npm prune --omit=dev \
+  && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx /root/.npm
 CMD ["node", "scripts/docker/bootstrap.mjs"]
 
 # ── Production app ─────────────────────────────────────────────────────────────
@@ -48,6 +50,9 @@ ENV HOSTNAME=0.0.0.0
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates \
   && rm -rf /var/lib/apt/lists/*
+
+# The server runs on node alone, so leave npm and its bundled packages out of the final image.
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 
 RUN addgroup --system --gid 1001 nodejs \
   && adduser --system --uid 1001 --ingroup nodejs nextjs \
