@@ -20,7 +20,13 @@ describe("local tier assignments", () => {
     render(<ComplexityTiersEditor {...p} />);
     expect(screen.getByText("Local · Docker")).toBeTruthy();
     expect(screen.queryByText("Not for chat")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Use local model for all tiers" }));
+    const start = () => fireEvent.click(screen.getByRole("button", { name: "Use local model for all tiers" }));
+    start();
+    expect(screen.getByText(/Your saved choices will be lost/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(p.onAssignTier).not.toHaveBeenCalled();
+    start();
+    fireEvent.click(screen.getByRole("button", { name: "Replace all five" }));
     expect(p.onAssignTier).toHaveBeenCalledTimes(5);
     for (const tier of ["Max", "Plus", "Standard", "Light", "Micro"]) expect(p.onAssignTier).toHaveBeenCalledWith(tier, "local-chat");
     expect(p.onModelSelectionModeChange).toHaveBeenCalledWith("auto");

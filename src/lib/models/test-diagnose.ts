@@ -14,6 +14,31 @@ export type ModelTestDiagnosis = {
   remediation: string | null;
 };
 
+/**
+ * Codes that say the model itself cannot be used here. Only these are saved as a failed check.
+ * `access_denied` is left out: it also covers a bad or expired key and a role without IAM access.
+ */
+const MODEL_UNUSABLE_CODES = new Set([
+  "not_available",
+  "not_chat_model",
+  "not_entitled",
+  "not_invocable",
+  "needs_inference_profile",
+]);
+
+export function isModelUnusableCode(code: string | undefined): boolean {
+  return code !== undefined && MODEL_UNUSABLE_CODES.has(code);
+}
+
+/**
+ * Sign-in and key problems. Their wording often says "not found" (an expired AWS SSO session does),
+ * which must not be read as the model being gone.
+ */
+const CREDENTIAL_ERROR_NAMES =
+  /^(CredentialsProviderError|TokenProviderError|SSOTokenProviderFailure|ExpiredToken(Exception)?|UnrecognizedClientException|InvalidSignatureException|InvalidClientTokenId|AuthenticationError)$/;
+const CREDENTIAL_ERROR_TEXT =
+  /\(401\)|sso session|(security|session|bearer) token|token (is |has )?(expired|invalid)|expired ?token|aws sso login|could not (load|resolve) (any )?credentials|credentials? (are |is |has |have )?(expired|not found|missing|invalid)|(invalid|incorrect).{0,20}api.?key|api.?key (is )?(not found|not valid|invalid|expired|missing)|invalid x-api-key|invalid_api_key|authentication_error/i;
+
 export function diagnoseModelTestError(
   err: unknown,
   provider: string,
@@ -23,6 +48,20 @@ export function diagnoseModelTestError(
   const raw = err instanceof Error ? err.message : String(err);
   const blob = `${name} ${raw}`;
 
+  // A provider outage says nothing about the model, whatever the response body mentions.
+  if (/\(5\d\d\)/.test(raw)) {
+    return { code: "error", message: raw, remediation: "The provider had a problem. Try again later." };
+  }
+  if (CREDENTIAL_ERROR_NAMES.test(name) || CREDENTIAL_ERROR_TEXT.test(raw)) {
+    return {
+      code: "access_denied",
+      message: raw,
+      remediation:
+        provider === "bedrock"
+          ? "The AWS sign-in could not be used. Sign in again (for example aws sso login), then test again."
+          : "The API key was not accepted. Check or replace it, then test again.",
+    };
+  }
   if (/insufficient_quota|billing|quota.*limit:\s*0|subscription|payment.required/i.test(raw)) {
     return { code: "quota_or_billing", message: "This API account has no usable quota or billing access for the model.", remediation: "Check this model's API quota and billing in the provider console, then test again." };
   }
@@ -76,7 +115,7 @@ export function diagnoseModelTestError(
         "This model id is not available in the selected region — it may be retired, or it may only exist behind a cross-region inference profile.",
     };
   }
-  if (/ValidationException|Invocation of model ID.*isn't supported/i.test(raw)) {
+  if (/ValidationException|Invocation of model ID.*isn.t supported/i.test(raw)) {
     const alreadyProfile = /^(us|eu|apac|global)\./i.test(modelId);
     return {
       code: alreadyProfile ? "not_invocable" : "needs_inference_profile",

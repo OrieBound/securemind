@@ -1,7 +1,7 @@
 /**
  * When a real chat call fails because the model itself is gone, take it off the active lists.
  *
- * A passed test is kept for a week, so a model the provider retires in the meantime stays in the menus
+ * A passed test does not expire, so a model the provider retires in the meantime stays in the menus
  * and every turn that picks it fails the same way. This reads the provider's error with the same
  * classifier the Test button uses. If it says the model id cannot run (retired, not found, not a chat
  * model, not available on this key), the model is recorded as failed. It then moves out of the chat
@@ -10,7 +10,7 @@
  */
 
 import { diagnoseModelTestError } from "./test-diagnose";
-import { modelCredentialScope, patchModelAvailability } from "./model-availability-store";
+import { modelCredentialScopes, patchModelAvailability } from "./model-availability-store";
 import { invalidateModelCatalogCache } from "./catalog";
 import type { ModelProvider } from "./types";
 
@@ -37,7 +37,10 @@ export async function retireModelAfterChatFailure(opts: {
   try {
     const { gone, code } = isModelGoneError(opts.err, opts.provider, opts.model);
     if (!gone) return null;
-    const scope = await modelCredentialScope(opts.provider);
+    const scopes = await modelCredentialScopes(opts.provider);
+    // Keys could not be read: the failure may not be about this key, so keep the model.
+    if (!scopes) return null;
+    const scope = scopes.current;
     await patchModelAvailability(
       { id: opts.model, provider: opts.provider },
       { verification: { ok: false, code, scope, checkedAt: new Date().toISOString() } },

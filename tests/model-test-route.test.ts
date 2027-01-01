@@ -12,8 +12,9 @@ const streamBedrockChat = vi.fn();
 const streamGroqChat = vi.fn();
 const streamOllamaChat = vi.fn();
 const patchModelAvailability = vi.fn();
+const modelCredentialScopes = vi.fn();
 vi.mock("@/lib/models/model-availability-store", () => ({
-  modelCredentialScope: vi.fn().mockResolvedValue("credential-scope"),
+  modelCredentialScopes: (...a: unknown[]) => modelCredentialScopes(...a),
   patchModelAvailability: (...a: unknown[]) => patchModelAvailability(...a),
 }));
 vi.mock("@/lib/models/catalog", () => ({ invalidateModelCatalogCache: vi.fn() }));
@@ -49,6 +50,7 @@ function post(body: unknown) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  modelCredentialScopes.mockResolvedValue({ current: "credential-scope", accepted: ["credential-scope"] });
   getIdentity.mockResolvedValue({
     userId: "admin-1",
     authenticated: true,
@@ -140,6 +142,35 @@ describe("POST /api/models/test", () => {
     expect(patchModelAvailability.mock.calls[0][1].verification.ok).toBe(false);
   });
 
+  it.each([
+    "OpenAI chat failed (429): Rate limit reached",
+    "OpenAI chat failed (429): insufficient_quota",
+    "OpenAI chat failed (503): model not found on this shard",
+    "fetch failed",
+    "Request was cancelled",
+    "Something odd happened",
+    "OpenAI chat failed (401): invalid key",
+  ])("reports but does not save a temporary failure: %s", async text => {
+    resolveAllowedModel.mockResolvedValue({ provider: "groq", model: "sample-model" });
+    streamGroqChat.mockImplementation(() => { throw new Error(text); });
+    const { POST } = await import("@/app/api/models/test/route");
+    const body = await (await POST(post({ modelId: "sample-model", provider: "groq" }))).json();
+    expect(body.ok).toBe(false);
+    expect(patchModelAvailability).not.toHaveBeenCalled();
+  });
+
+  it("does not save a result when the key changed during the check", async () => {
+    resolveAllowedModel.mockResolvedValue({ provider: "groq", model: "sample-model" });
+    modelCredentialScopes
+      .mockResolvedValueOnce({ current: "old-key", accepted: ["old-key"] })
+      .mockResolvedValue({ current: "new-key", accepted: ["new-key"] });
+    streamGroqChat.mockReturnValue(yields("OK"));
+    const { POST } = await import("@/app/api/models/test/route");
+    const body = await (await POST(post({ modelId: "sample-model", provider: "groq" }))).json();
+    expect(body.ok).toBe(true);
+    expect(patchModelAvailability).not.toHaveBeenCalled();
+  });
+
   it("does not verify an empty stream", async () => {
     resolveAllowedModel.mockResolvedValue({ provider: "groq", model: "sample-model" });
     streamGroqChat.mockReturnValue(yields(" "));
@@ -147,10 +178,10 @@ describe("POST /api/models/test", () => {
     const body = await (await POST(post({ modelId: "sample-model", provider: "groq" }))).json();
     expect(body.code).toBe("empty_response");
     expect(resolveAllowedModel).toHaveBeenCalledWith("sample-model", { forTest: true, provider: "groq" });
-    expect(patchModelAvailability.mock.calls[0][1].verification.ok).toBe(false);
+    expect(patchModelAvailability).not.toHaveBeenCalled();
   });
 
-  it("cancels the provider request at the timeout and saves a failed check", async () => {
+  it("cancels the provider request at the timeout and does not replace an earlier pass", async () => {
     resolveAllowedModel.mockResolvedValue({ provider: "groq", model: "sample-model" });
     let requestSignal: AbortSignal | undefined;
     streamGroqChat.mockImplementation(async function* (_messages, _model, _usage, signal: AbortSignal) {
@@ -165,6 +196,6 @@ describe("POST /api/models/test", () => {
     const body = await (await pending).json();
     expect(body.code).toBe("timeout");
     expect(requestSignal?.aborted).toBe(true);
-    expect(patchModelAvailability.mock.calls[0][1].verification.ok).toBe(false);
+    expect(patchModelAvailability).not.toHaveBeenCalled();
   });
 });

@@ -3,7 +3,7 @@
  * Keep in sync with COMPLEXITY_TIERS in router.ts.
  */
 
-import { isChatUsableModelId } from "./catalog-shared";
+import { isChatUsableModelId, type CatalogModel } from "./catalog-shared";
 
 export const COMPLEXITY_TIER_NAMES = ["Max", "Plus", "Standard", "Light", "Micro"] as const;
 export type ComplexityTierName = (typeof COMPLEXITY_TIER_NAMES)[number];
@@ -95,4 +95,22 @@ export function displayModelForTier(opts: {
   }
   if (opts.localFallbackModel) return opts.localFallbackModel;
   return "";
+}
+
+/** Why a saved model cannot be used right now. `listKnown` is false when its list did not load. */
+export function savedModelProblem(
+  model: Pick<CatalogModel, "verification" | "needsRecheck" | "hidden" | "access"> | null | undefined,
+  listKnown: boolean,
+): string {
+  if (!listKnown) return "couldn't be checked";
+  if (!model) return "not listed right now";
+  if (model.hidden) return "hidden";
+  if (model.access === "needs_enablement") return "turn it on in AWS";
+  if (model.needsRecheck) return "needs a re-check";
+  if (model.verification === "failed") return "check failed";
+  return "not enabled yet";
+}
+
+export function savedChoiceNote(savedName: string, problem: string, usingName?: string | null): string {
+  return `Saved: ${savedName} · ${problem}.${usingName ? ` Using ${usingName} for now.` : ""}`;
 }

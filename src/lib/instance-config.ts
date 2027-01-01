@@ -9,13 +9,18 @@
 
 import { db } from "@/lib/db";
 import { isHostedRuntime, runtimeDeployment, runtimeEdition } from "@/lib/runtime-env";
-import { hostedInstanceConfig } from "@/lib/instance-config-hosted";
+import {
+  emptyInstanceConfigRow,
+  hostedInstanceConfig,
+  type KeyLock,
+} from "@/lib/instance-config-hosted";
 import type { WizardStorageChoice } from "@/lib/wizard-storage";
 import { decryptSecret, encryptSecret } from "@/lib/secret-at-rest";
 import {
   readVendorKeyBundle,
   writeVendorKeyBundle,
   type VendorExtraKey,
+  type VendorKeyBundle,
 } from "@/lib/vendor-key-store";
 import {
   detectProviderKey,
@@ -74,6 +79,13 @@ export type InstanceConfigRow = {
   taskModels?: unknown;
   updatedAt: Date;
   updatedByUserId: string | null;
+  /** Stored vendor keys could not be read just now. Not the same as having none. Never stored. */
+  keysUnavailable?: boolean;
+  /**
+   * The settings row itself could not be read: every other field is a closed default, not what the
+   * Admin saved. Never stored.
+   */
+  settingsUnavailable?: boolean;
 };
 
 /** Public (no secrets) row in the Admin keys inventory. */
@@ -111,6 +123,8 @@ export type PublicProviderStatus = {
   aws: AwsCredentialStatus;
   /** Unified credential inventory for Settings UI. */
   keys: KeyInventoryItem[];
+  /** Saved vendor keys could not be read just now, so `keys` may be missing some. */
+  keysUnavailable?: boolean;
 };
 
 type ExtraKey = {
@@ -186,32 +200,89 @@ function decryptConfigRow(row: InstanceConfigRow): InstanceConfigRow {
   };
 }
 
+const KEYS_UNREADABLE_MESSAGE =
+  "Your saved keys could not be read just now, so nothing was changed. Try again in a moment.";
+
+/**
+ * Keys an older version left in the settings row that are not confirmed to be in `stored`, as they
+ * sit in the row. One that cannot be decrypted is never confirmed, so it is never erased.
+ */
+function unstoredLegacyKeys(row: InstanceConfigRow, stored: VendorKeyBundle) {
+  const oldGroq = row.groqApiKey ? tryDecrypt(row.groqApiKey)?.trim() : null;
+  const groq = row.groqApiKey && (!oldGroq || oldGroq !== stored.groqApiKey?.trim()) ? row.groqApiKey : null;
+  let extras: unknown = row.extraProviderKeys ?? null;
+  if (Array.isArray(extras)) {
+    const left = extras.filter(entry => {
+      const [key] = parseExtraKeys([entry]);
+      const secret = key ? tryDecrypt(key.secret)?.trim() : null;
+      return !secret || !stored.extra.some(k => k.secret.trim() === secret);
+    });
+    extras = left.length > 0 ? left : null;
+  }
+  return { groqApiKey: groq, extraProviderKeys: extras };
+}
+
+function allLegacyKeysStored(row: InstanceConfigRow, stored: VendorKeyBundle): boolean {
+  const left = unstoredLegacyKeys(row, stored);
+  return !left.groqApiKey && !left.extraProviderKeys;
+}
+
 export async function getInstanceConfig(): Promise<InstanceConfigRow | null> {
   if (isHostedRuntime()) {
     try {
       const row = await hostedInstanceConfig().get();
       if (!row) return null;
       const decrypted = decryptConfigRow(row);
-      const bundle = await readVendorKeyBundle();
+      let bundle;
+      try {
+        bundle = await readVendorKeyBundle();
+      } catch (err) {
+        console.warn(
+          "[instance-config] saved vendor keys could not be read:",
+          err instanceof Error ? err.name : "unknown error",
+        );
+        // No migration or cleanup here: we do not know what is stored.
+        return { ...decrypted, groqApiKey: null, extraProviderKeys: [], keysUnavailable: true };
+      }
       const leftoverExtras = parseExtraKeys(decrypted.extraProviderKeys);
       const leftoverGroq = decrypted.groqApiKey?.trim() || null;
       const leftoverHas = Boolean(leftoverGroq) || leftoverExtras.length > 0;
       const smEmpty = !bundle.groqApiKey && bundle.extra.length === 0;
       let keys = bundle;
       if (smEmpty && leftoverHas) {
+        keys = { groqApiKey: leftoverGroq, extra: leftoverExtras as VendorExtraKey[] };
+        let lock: KeyLock | null = null;
         try {
-          await writeVendorKeyBundle({
-            groqApiKey: leftoverGroq,
-            extra: leftoverExtras as VendorExtraKey[],
-          });
-          keys = { groqApiKey: leftoverGroq, extra: leftoverExtras };
-          await hostedInstanceConfig().merge({ groqApiKey: null, extraProviderKeys: null });
+          lock = await hostedInstanceConfig().lockKeys();
+          // Read again under the lock: a save may have stored or removed keys meanwhile.
+          const stored = await readVendorKeyBundle({ fresh: true });
+          const latest = await hostedInstanceConfig().get();
+          if (stored.groqApiKey || stored.extra.length > 0 || !latest) {
+            keys = stored;
+          } else {
+            const legacy = decryptConfigRow(latest);
+            keys = {
+              groqApiKey: legacy.groqApiKey?.trim() || null,
+              extra: parseExtraKeys(legacy.extraProviderKeys) as VendorExtraKey[],
+            };
+            if ((keys.groqApiKey || keys.extra.length > 0) && lock.stillHeld()) {
+              await writeVendorKeyBundle(keys);
+              if (allLegacyKeysStored(latest, keys)) {
+                await hostedInstanceConfig().merge({ groqApiKey: null, extraProviderKeys: null });
+              }
+            }
+          }
         } catch {
-          keys = { groqApiKey: leftoverGroq, extra: leftoverExtras };
+          // Keep using the keys from the row; the next read tries again.
+        } finally {
+          await lock?.release();
         }
       } else {
-        if (row.groqApiKey || row.extraProviderKeys) {
-          await hostedInstanceConfig().merge({ groqApiKey: null, extraProviderKeys: null });
+        if ((row.groqApiKey || row.extraProviderKeys) && allLegacyKeysStored(row, bundle)) {
+          // A failed tidy-up must not hide the settings that were just read.
+          await hostedInstanceConfig()
+            .merge({ groqApiKey: null, extraProviderKeys: null })
+            .catch(() => {});
         }
       }
       return {
@@ -219,8 +290,14 @@ export async function getInstanceConfig(): Promise<InstanceConfigRow | null> {
         groqApiKey: keys.groqApiKey,
         extraProviderKeys: keys.extra,
       };
-    } catch {
-      return null;
+    } catch (err) {
+      console.warn(
+        "[instance-config] saved settings could not be read:",
+        err instanceof Error ? err.name : "unknown error",
+      );
+      // Closed defaults (no consent, no billable AWS, no keys), marked so that nobody mistakes
+      // them for what the Admin saved. A missing row is still null.
+      return { ...emptyInstanceConfigRow(), settingsUnavailable: true, keysUnavailable: true };
     }
   }
   try {
@@ -233,7 +310,7 @@ export async function getInstanceConfig(): Promise<InstanceConfigRow | null> {
 
 export async function ensureInstanceConfig(): Promise<InstanceConfigRow> {
   const existing = await getInstanceConfig();
-  if (existing) return existing;
+  if (existing && !existing.settingsUnavailable) return existing;
   if (isHostedRuntime()) {
     const row = await hostedInstanceConfig().ensure();
     return (await getInstanceConfig()) ?? decryptConfigRow(row);
@@ -412,9 +489,11 @@ export async function getVendorConsentFlags(): Promise<{
   voiceSttChoice: VoiceSttChoice | null;
   voiceSttAudioAckAt: string | null;
   allowRealAws: boolean;
+  keysUnavailable?: boolean;
 }> {
   const row = await getInstanceConfig();
   return {
+    ...(row?.keysUnavailable ? { keysUnavailable: true } : {}),
     hasGroqKey: Boolean(row?.groqApiKey?.trim()),
     hasEnvGroqKey: Boolean(process.env.GROQ_API_KEY?.trim()),
     externalRiskAckAt: row?.externalRiskAckAt?.toISOString() ?? null,
@@ -442,9 +521,10 @@ export async function getPublicProviderStatus(): Promise<PublicProviderStatus> {
     externalRiskAckAt: row?.externalRiskAckAt?.toISOString() ?? null,
     voiceSttChoice: parseVoiceSttChoice(row?.voiceSttChoice),
     voiceSttAudioAckAt: row?.voiceSttAudioAckAt?.toISOString() ?? null,
-    updatedAt: row?.updatedAt?.toISOString() ?? null,
+    updatedAt: row?.settingsUnavailable ? null : (row?.updatedAt?.toISOString() ?? null),
     aws,
     keys: buildKeyInventory(row, aws),
+    ...(row?.keysUnavailable ? { keysUnavailable: true } : {}),
   };
 }
 
@@ -475,16 +555,48 @@ export type ProviderPatch = {
   removeKeyId?: string;
 };
 
-export async function patchInstanceConfig(
+function patchTouchesKeys(patch: ProviderPatch): boolean {
+  return (
+    patch.clearGroqApiKey === true ||
+    (typeof patch.groqApiKey === "string" && Boolean(patch.groqApiKey.trim())) ||
+    Boolean(patch.addKey?.secret?.trim()) ||
+    Boolean(patch.removeKeyId)
+  );
+}
+
+/** Write a settings change. `lock` is held whenever hosted keys are being rewritten. */
+async function savePatch(
   patch: ProviderPatch,
   updatedByUserId: string,
-): Promise<PublicProviderStatus> {
-  await ensureInstanceConfig();
-  const existing = await getInstanceConfig();
+  lock: KeyLock | null,
+): Promise<void> {
+  const hostedKeys = isHostedRuntime();
+  let existing: InstanceConfigRow | null;
+  // Hosted: what is in Parameter Store now, only when this save will rewrite it.
+  let storedKeys: VendorKeyBundle | null = null;
+  // Local: the key list as stored, so entries that no longer decrypt survive a rewrite.
+  let localExtras: ExtraKey[] = [];
+  if (hostedKeys) {
+    // Strict and uncached: a failed read must stop the save, never pass for "nothing saved".
+    try {
+      existing = await hostedInstanceConfig().ensure();
+      if (lock) storedKeys = await readVendorKeyBundle({ fresh: true });
+    } catch (err) {
+      console.warn(
+        "[instance-config] settings not saved, a read failed:",
+        err instanceof Error ? err.name : "unknown error",
+      );
+      throw new ProviderConfigError(KEYS_UNREADABLE_MESSAGE, 503);
+    }
+  } else {
+    await ensureInstanceConfig();
+    existing = await getInstanceConfig();
+    const raw = await db.instanceConfig.findUnique({ where: { id: "singleton" } });
+    localExtras = parseExtraKeys(raw?.extraProviderKeys);
+  }
   const data: Record<string, unknown> = { updatedByUserId };
 
   if (patch.primaryProvider) data.primaryProvider = patch.primaryProvider;
-  const hostedKeys = isHostedRuntime();
   if (!hostedKeys) {
     if (patch.clearGroqApiKey) data.groqApiKey = null;
     else if (typeof patch.groqApiKey === "string" && patch.groqApiKey.trim()) {
@@ -555,7 +667,7 @@ export async function patchInstanceConfig(
     if (kind === "groq") {
       if (!hostedKeys) data.groqApiKey = encryptSecret(secret);
     } else if (!hostedKeys) {
-      const extras = parseExtraKeys(existing?.extraProviderKeys);
+      const extras = [...localExtras];
       extras.push({
         id: crypto.randomUUID(),
         kind,
@@ -564,6 +676,8 @@ export async function patchInstanceConfig(
         region: patch.addKey.region?.trim() || null,
         createdAt: new Date().toISOString(),
       });
+      // encryptSecret leaves already-encrypted values as they are.
+      localExtras = extras;
       data.extraProviderKeys = extras.map(k => ({ ...k, secret: encryptSecret(k.secret) ?? k.secret }));
     }
   }
@@ -573,55 +687,83 @@ export async function patchInstanceConfig(
       data.groqApiKey = null;
     } else if (patch.removeKeyId.startsWith("extra:")) {
       const id = patch.removeKeyId.slice("extra:".length);
-      data.extraProviderKeys = parseExtraKeys(existing?.extraProviderKeys)
+      data.extraProviderKeys = localExtras
         .filter(k => k.id !== id)
         .map(k => ({ ...k, secret: encryptSecret(k.secret) ?? k.secret }));
     }
   }
 
-  if (hostedKeys) {
-    const touchesKeys =
-      patch.clearGroqApiKey === true ||
-      (typeof patch.groqApiKey === "string" && Boolean(patch.groqApiKey.trim())) ||
-      Boolean(patch.addKey?.secret?.trim()) ||
-      Boolean(patch.removeKeyId);
-    if (touchesKeys) {
-      let groq = existing?.groqApiKey?.trim() || null;
-      let extras = parseExtraKeys(existing?.extraProviderKeys) as VendorExtraKey[];
-      if (patch.clearGroqApiKey || patch.removeKeyId === "groq-instance") groq = null;
-      else if (typeof patch.groqApiKey === "string" && patch.groqApiKey.trim()) {
-        groq = patch.groqApiKey.trim();
-      }
-      if (patch.addKey?.secret?.trim()) {
-        const secret = patch.addKey.secret.trim();
-        const detected = detectProviderKey(secret);
-        const kind = patch.addKey.kind ?? detected.kind;
-        if (kind === "groq") groq = secret;
-        else {
-          extras.push({
-            id: crypto.randomUUID(),
-            kind,
-            label: patch.addKey.label?.trim() || kindDisplayName(kind),
-            secret,
-            region: patch.addKey.region?.trim() || null,
-            createdAt: new Date().toISOString(),
-          });
-        }
-      }
-      if (patch.removeKeyId?.startsWith("extra:")) {
-        const id = patch.removeKeyId.slice("extra:".length);
-        extras = extras.filter(k => k.id !== id);
-      }
-      await writeVendorKeyBundle({ groqApiKey: groq, extra: extras });
-      data.groqApiKey = null;
-      data.extraProviderKeys = null;
+  if (storedKeys) {
+    // Keys an older version left in the settings row, if they never reached Parameter Store.
+    const leftover = !storedKeys.groqApiKey && storedKeys.extra.length === 0;
+    const legacy = leftover && existing ? decryptConfigRow(existing) : null;
+    let groq = (legacy ? legacy.groqApiKey?.trim() : storedKeys.groqApiKey) || null;
+    let extras = legacy
+      ? (parseExtraKeys(legacy.extraProviderKeys) as VendorExtraKey[])
+      : storedKeys.extra;
+    // Drop from the row only what Parameter Store will hold; keep anything that cannot be read.
+    const left = existing ? unstoredLegacyKeys(existing, { groqApiKey: groq, extra: [...extras] }) : null;
+    const groqChanged = patch.clearGroqApiKey || patch.removeKeyId === "groq-instance" ||
+      Boolean(patch.groqApiKey?.trim()) || Boolean(patch.addKey?.secret?.trim());
+    if (left?.groqApiKey && groqChanged && tryDecrypt(left.groqApiKey)) left.groqApiKey = null;
+    if (patch.clearGroqApiKey || patch.removeKeyId === "groq-instance") groq = null;
+    else if (typeof patch.groqApiKey === "string" && patch.groqApiKey.trim()) {
+      groq = patch.groqApiKey.trim();
     }
+    if (patch.addKey?.secret?.trim()) {
+      const secret = patch.addKey.secret.trim();
+      const detected = detectProviderKey(secret);
+      const kind = patch.addKey.kind ?? detected.kind;
+      if (kind === "groq") groq = secret;
+      else {
+        extras.push({
+          id: crypto.randomUUID(),
+          kind,
+          label: patch.addKey.label?.trim() || kindDisplayName(kind),
+          secret,
+          region: patch.addKey.region?.trim() || null,
+          createdAt: new Date().toISOString(),
+        });
+      }
+    }
+    if (patch.removeKeyId?.startsWith("extra:")) {
+      const id = patch.removeKeyId.slice("extra:".length);
+      extras = extras.filter(k => k.id !== id);
+    }
+    // Too slow: the lock may pass to another save, so do not write over it.
+    if (!lock?.stillHeld()) throw new ProviderConfigError(KEYS_UNREADABLE_MESSAGE, 503);
+    await writeVendorKeyBundle({ groqApiKey: groq, extra: extras });
+    data.groqApiKey = left?.groqApiKey ?? null;
+    data.extraProviderKeys = left?.extraProviderKeys ?? null;
   }
 
-  if (isHostedRuntime()) {
+  if (hostedKeys) {
     await hostedInstanceConfig().merge(data);
   } else {
     await db.instanceConfig.update({ where: { id: "singleton" }, data });
+  }
+}
+
+export async function patchInstanceConfig(
+  patch: ProviderPatch,
+  updatedByUserId: string,
+): Promise<PublicProviderStatus> {
+  let lock: KeyLock | null = null;
+  if (isHostedRuntime() && patchTouchesKeys(patch)) {
+    try {
+      lock = await hostedInstanceConfig().lockKeys();
+    } catch (err) {
+      console.warn(
+        "[instance-config] settings not saved, no key lock:",
+        err instanceof Error ? err.name : "unknown error",
+      );
+      throw new ProviderConfigError(KEYS_UNREADABLE_MESSAGE, 503);
+    }
+  }
+  try {
+    await savePatch(patch, updatedByUserId, lock);
+  } finally {
+    await lock?.release();
   }
   // Profile / region / gate changes must re-run detection immediately.
   resetAwsCredentialCache();

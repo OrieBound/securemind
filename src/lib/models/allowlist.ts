@@ -9,8 +9,8 @@
 import { builtinChatModels } from "./router";
 import { getModelCatalogCached } from "./catalog";
 import { BEDROCK_TEXT_MODELS, isBedrockRestrictedAccessId, isChatUsableModelId } from "./catalog-shared";
-import { getModelAvailability } from "./model-availability-store";
-import { modelKey } from "./model-availability";
+import { getModelAvailability, modelCredentialScopes } from "./model-availability-store";
+import { modelKey, withModelAvailability } from "./model-availability";
 import type { ModelProvider } from "./types";
 
 export type AllowedModel = {
@@ -33,13 +33,13 @@ export async function resolveAllowedModel(
   const builtins = builtinChatModels();
   const builtinProvider = builtins.get(id);
   if (builtinProvider && !options?.forTest) {
-    if (await adminHid(builtinProvider, id)) return null;
+    if (await isBlocked(builtinProvider, id)) return null;
     return { model: id, provider: builtinProvider };
   }
 
   const bedrockFallback = BEDROCK_TEXT_MODELS.find(m => m.id === id);
   if (bedrockFallback && !options?.forTest) {
-    if (await adminHid("bedrock", id)) return null;
+    if (await isBlocked("bedrock", id)) return null;
     return { model: bedrockFallback.id, provider: "bedrock" };
   }
 
@@ -61,11 +61,19 @@ export async function resolveAllowedModel(
   return null;
 }
 
-/** True when an Admin hid this model. A storage error keeps the old behaviour (allowed). */
-async function adminHid(provider: ModelProvider, id: string): Promise<boolean> {
+/**
+ * True when an Admin hid this model, or it has a failed check for the current credentials (the
+ * same rule as the catalog path below). A storage error keeps the old behaviour (allowed).
+ */
+async function isBlocked(provider: ModelProvider, id: string): Promise<boolean> {
   try {
-    const records = await getModelAvailability();
-    return records[modelKey({ provider, id })]?.hidden === true;
+    const record = (await getModelAvailability())[modelKey({ provider, id })];
+    if (record?.hidden === true) return true;
+    if (record?.verification?.ok !== false) return false;
+    const scopes = await modelCredentialScopes(provider);
+    if (!scopes) return false;
+    const model = { id, name: id, provider, modality: "text" as const };
+    return withModelAvailability(model, record, scopes.accepted).verification === "failed";
   } catch {
     return false;
   }

@@ -3,7 +3,7 @@
  * hosted Dynamo InstanceConfig JSON, local `.data/pricing-overrides.json`.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { hostedInstanceConfig } from "@/lib/instance-config-hosted";
 import { isHostedRuntime } from "@/lib/runtime-env";
@@ -16,14 +16,25 @@ function localOverridesPath(): string {
   return join(".data", "pricing-overrides.json");
 }
 
+/** No file means no overrides. A file that cannot be read or parsed throws. */
 function readLocalOverridesFile(): RateOverrideMap {
-  const file = localOverridesPath();
-  if (!existsSync(file)) return {};
+  let text: string;
   try {
-    return parseRateOverrides(JSON.parse(readFileSync(file, "utf8")));
-  } catch {
-    return {};
+    text = readFileSync(localOverridesPath(), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw err;
   }
+  let stored: unknown = null;
+  try {
+    stored = JSON.parse(text);
+  } catch {
+    // Reported below; the parse error can quote the file.
+  }
+  if (!stored || typeof stored !== "object" || Array.isArray(stored)) {
+    throw new Error("The saved price overrides could not be read.");
+  }
+  return parseRateOverrides(stored);
 }
 
 function writeLocalOverridesFile(map: RateOverrideMap): void {
@@ -32,16 +43,16 @@ function writeLocalOverridesFile(map: RateOverrideMap): void {
   writeFileSync(file, `${JSON.stringify(map, null, 2)}\n`, "utf8");
 }
 
+/**
+ * Throws when the saved overrides cannot be read, so "could not read" is never shown, and then
+ * saved, as "none". Cost estimates catch this and use list prices.
+ */
 export async function getPricingRateOverrides(): Promise<RateOverrideMap> {
-  try {
-    if (isHostedRuntime()) {
-      const row = await hostedInstanceConfig().get();
-      return parseRateOverrides(row?.pricingRateOverrides);
-    }
-    return readLocalOverridesFile();
-  } catch {
-    return {};
+  if (isHostedRuntime()) {
+    const row = await hostedInstanceConfig().get();
+    return parseRateOverrides(row?.pricingRateOverrides);
   }
+  return readLocalOverridesFile();
 }
 
 export async function savePricingRateOverrides(

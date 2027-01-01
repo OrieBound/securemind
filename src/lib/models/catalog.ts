@@ -4,6 +4,7 @@
 
 import {
   getInstanceAwsStatus,
+  getInstanceConfig,
   instanceCanUseBedrock,
   resolveRuntimeSecrets,
 } from "@/lib/instance-config";
@@ -19,7 +20,7 @@ import { listXaiModels } from "./xai";
 import { runtimeEdition } from "@/lib/runtime-env";
 import { selectInvocableBedrockModels, applyBedrockAvailability, uniqueFoundationModelIds, type BedrockAvailability } from "./bedrock-catalog";
 import { isBedrockIdDenied } from "./bedrock-denylist";
-import { getModelAvailability, modelCredentialScope } from "./model-availability-store";
+import { getModelAvailability, modelCredentialScopes, type ModelScopes } from "./model-availability-store";
 import { modelKey, withModelAvailability } from "./model-availability";
 import {
   BEDROCK_TEXT_MODELS,
@@ -191,9 +192,22 @@ async function listOllamaModels(): Promise<CatalogModel[]> {
 
 export type ModelCatalog = ModelCatalogBuckets & {
   errors: string[];
+  /** Providers whose list could not be loaded just now, with plain wording. */
+  providerErrors?: Partial<Record<CatalogModel["provider"], string>>;
 };
 
 const CATALOG_TTL_MS = 60_000;
+/** A list with a provider missing is retried soon. */
+const CATALOG_ERROR_TTL_MS = 5_000;
+export const KEYS_UNAVAILABLE_NOTE = "Saved keys could not be read just now. They have not been deleted.";
+
+type Provider = CatalogModel["provider"];
+type VendorProvider = Exclude<Provider, "bedrock" | "ollama">;
+const VENDOR_LABELS: Record<VendorProvider, string> = {
+  groq: "Groq", openai: "OpenAI", anthropic: "Anthropic", google: "Google Gemini", xai: "Grok",
+};
+/** The last list each provider returned, with the credential scope it was read under. */
+const lastGood = new Map<Provider, { scope: string; models: CatalogModel[] }>();
 let catalogCache: { at: number; value: ModelCatalog } | null = null;
 let catalogInflight: Promise<ModelCatalog> | null = null;
 let catalogGeneration = 0;
@@ -213,7 +227,8 @@ export function invalidateModelCatalogCache(): void {
  */
 export async function getModelCatalogCached(opts?: { fresh?: boolean }): Promise<ModelCatalog> {
   const now = Date.now();
-  if (!opts?.fresh && catalogCache && now - catalogCache.at < CATALOG_TTL_MS) {
+  const ttl = Object.keys(catalogCache?.value.providerErrors ?? {}).length ? CATALOG_ERROR_TTL_MS : CATALOG_TTL_MS;
+  if (!opts?.fresh && catalogCache && now - catalogCache.at < ttl) {
     return catalogCache.value;
   }
   if (!opts?.fresh && catalogInflight) return catalogInflight;
@@ -230,78 +245,91 @@ export async function getModelCatalogCached(opts?: { fresh?: boolean }): Promise
   return pending;
 }
 
+/** Bad or unauthorised credentials. Anything else is treated as temporary. */
+function isRejectedCredential(err: unknown): boolean {
+  const text = err instanceof Error ? `${err.name} ${err.message}` : String(err);
+  return /\(40[13]\)|rejected this API key|AccessDenied|not authorized|UnrecognizedClient/i.test(text);
+}
+
 export async function getModelCatalog(): Promise<ModelCatalog> {
-  const secrets = await resolveRuntimeSecrets();
+  const [row, secrets] = await Promise.all([getInstanceConfig(), resolveRuntimeSecrets()]);
+  const keysUnavailable = row?.keysUnavailable === true;
   const errors: string[] = [];
-  let groq: CatalogModel[] = [];
-  const groqKey = selectGroqApiKey(secrets);
-  if (groqKey && secrets.externalRiskAcknowledged) {
+  const providerErrors: NonNullable<ModelCatalog["providerErrors"]> = {};
+  const scopes = new Map<Provider, ModelScopes | null>();
+  const scopeFor = async (provider: Provider) => {
+    if (!scopes.has(provider)) scopes.set(provider, await modelCredentialScopes(provider));
+    return scopes.get(provider)!;
+  };
+
+  /** List one provider; on a temporary failure keep its last list while the credentials match. */
+  const load = async (
+    provider: Provider,
+    list: () => Promise<CatalogModel[]>,
+    onError: (err: unknown) => { error: string; note: string; fallback: CatalogModel[] },
+  ): Promise<CatalogModel[]> => {
+    const scope = await scopeFor(provider);
     try {
-      groq = await listGroqModels(groqKey);
+      const models = await list();
+      if (scope) lastGood.set(provider, { scope: scope.current, models });
+      return models;
     } catch (err) {
-      errors.push(formatGroqConnectivityError(err));
+      const failure = onError(err);
+      errors.push(failure.error);
+      providerErrors[provider] = failure.note;
+      const previous = lastGood.get(provider);
+      const usable = previous && !isRejectedCredential(err) && (!scope || previous.scope === scope.current);
+      return usable ? previous.models : failure.fallback;
     }
-  }
+  };
+
+  const loadVendor = async (
+    provider: VendorProvider,
+    key: string | null,
+    list: (key: string) => Promise<CatalogModel[]>,
+    describe: (err: unknown) => string,
+  ): Promise<CatalogModel[]> => {
+    const models = key
+      ? await load(provider, () => list(key), err => ({
+          error: describe(err),
+          note: isRejectedCredential(err)
+            ? `${VENDOR_LABELS[provider]} rejected the saved key when listing models.`
+            : `${VENDOR_LABELS[provider]} could not list its models just now.`,
+          fallback: [],
+        }))
+      : [];
+    if (!keysUnavailable) return models;
+    providerErrors[provider] = KEYS_UNAVAILABLE_NOTE;
+    return key ? models : lastGood.get(provider)?.models ?? [];
+  };
+  const messageOr = (fallback: string) => (err: unknown) => (err instanceof Error ? err.message : fallback);
+
+  const groqKey = secrets.externalRiskAcknowledged ? selectGroqApiKey(secrets) : null;
+  const groq = await loadVendor("groq", groqKey, listGroqModels, formatGroqConnectivityError);
   const ollama = runtimeEdition() === "local" || process.env.OLLAMA_BASE_URL ? await listOllamaModels() : [];
 
   let bedrock: CatalogModel[] = [];
   if (await instanceCanUseBedrock()) {
     const aws = await getInstanceAwsStatus();
-    try {
-      bedrock = await listBedrockModels(aws.region ?? "us-east-1", aws.profile);
-    } catch (err) {
-      bedrock = BEDROCK_TEXT_MODELS;
-      errors.push(formatBedrockCatalogError(err, runtimeEdition()));
-    }
+    bedrock = await load("bedrock", () => listBedrockModels(aws.region ?? "us-east-1", aws.profile), err => ({
+      error: formatBedrockCatalogError(err, runtimeEdition()),
+      note: "Amazon Bedrock could not list its models just now.",
+      fallback: BEDROCK_TEXT_MODELS,
+    }));
   }
 
-  let openai: CatalogModel[] = [];
-  let anthropic: CatalogModel[] = [];
-  let google: CatalogModel[] = [];
-  let xai: CatalogModel[] = [];
-
-  const openaiKey = await resolveVendorApiKey("openai");
-  if (openaiKey) {
-    try {
-      openai = await listOpenAIModels(openaiKey);
-    } catch (err) {
-      errors.push(err instanceof Error ? err.message : "OpenAI catalog failed");
-    }
-  }
-
-  const anthropicKey = await resolveVendorApiKey("anthropic");
-  if (anthropicKey) {
-    try {
-      anthropic = await listAnthropicModels(anthropicKey);
-    } catch (err) {
-      errors.push(err instanceof Error ? err.message : "Anthropic catalog failed");
-    }
-  }
-
-  const googleKey = await resolveVendorApiKey("google");
-  if (googleKey) {
-    try {
-      google = await listGoogleModels(googleKey);
-    } catch (err) {
-      errors.push(err instanceof Error ? err.message : "Google catalog failed");
-    }
-  }
-
-  const xaiKey = await resolveVendorApiKey("xai");
-  if (xaiKey) {
-    try {
-      xai = await listXaiModels(xaiKey);
-    } catch (err) {
-      errors.push(err instanceof Error ? err.message : "Grok catalog failed");
-    }
-  }
+  const openai = await loadVendor("openai", await resolveVendorApiKey("openai"), listOpenAIModels, messageOr("OpenAI catalog failed"));
+  const anthropic = await loadVendor("anthropic", await resolveVendorApiKey("anthropic"), listAnthropicModels, messageOr("Anthropic catalog failed"));
+  const google = await loadVendor("google", await resolveVendorApiKey("google"), listGoogleModels, messageOr("Google catalog failed"));
+  const xai = await loadVendor("xai", await resolveVendorApiKey("xai"), listXaiModels, messageOr("Grok catalog failed"));
 
   const buckets = { groq, bedrock, ollama, openai, anthropic, google, xai };
   const records = await getModelAvailability();
   await Promise.all((Object.keys(buckets) as Array<keyof typeof buckets>).map(async provider => {
     if (!buckets[provider].length) return;
-    const scope = await modelCredentialScope(provider);
-    buckets[provider] = buckets[provider].map(model => withModelAvailability(model, records[modelKey(model)], scope));
+    const scope = await scopeFor(provider);
+    buckets[provider] = buckets[provider].map(model =>
+      withModelAvailability(model, records[modelKey(model)], scope?.accepted ?? null));
   }));
-  return { ...buckets, errors };
+  return { ...buckets, errors, providerErrors };
 }

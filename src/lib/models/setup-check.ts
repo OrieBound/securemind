@@ -9,6 +9,26 @@
 
 import { isChatUsableModelId, type CatalogModel } from "./catalog-shared";
 
+/** How long a model the sweep could not decide is passed over on an ordinary run. */
+const ATTEMPT_PAUSE_MS = 15 * 60_000;
+/** Room for the browser clock (`recheckSince`) and the server clock to differ. */
+const CLOCK_SLACK_MS = 2 * 60_000;
+
+/**
+ * Temporary failures are not saved as checks, so without this the sweep would ask the same model
+ * again on every call. A re-check run only passes over models tried during that run.
+ */
+export function triedRecently(
+  attemptAt: string,
+  recheckBefore: number | undefined,
+  now = Date.now(),
+): boolean {
+  const cutoff = recheckBefore === undefined
+    ? now - ATTEMPT_PAUSE_MS
+    : Math.min(recheckBefore, now) - CLOCK_SLACK_MS;
+  return Date.parse(attemptAt) >= cutoff;
+}
+
 /** Failures that mean the account or network, not this one model. */
 export function isAccountWideSetupStop(code: string | undefined, message?: string | null): boolean {
   if (code === "quota_or_billing") return true;

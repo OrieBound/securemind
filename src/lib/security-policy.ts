@@ -9,7 +9,7 @@
 
 import { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
-import { ensureInstanceConfig, getInstanceConfig } from "@/lib/instance-config";
+import { ensureInstanceConfig, getInstanceConfig, type InstanceConfigRow } from "@/lib/instance-config";
 import { isHostedRuntime } from "@/lib/runtime-env";
 import {
   DEFAULT_SAFE_TERMS,
@@ -80,9 +80,44 @@ export type SecurityPolicyPublic = {
   updatedByUserId: string | null;
 };
 
+/** The saved policy could not be read. Never answered with defaults, which may be weaker. */
+export class SecurityPolicyUnavailableError extends Error {
+  status = 503;
+  constructor() {
+    super("The security settings could not be read just now, so nothing was saved. Try again in a moment.");
+    this.name = "SecurityPolicyUnavailableError";
+  }
+}
+
+function unavailable(err: unknown): SecurityPolicyUnavailableError {
+  console.warn("[security-policy] settings unavailable:", err instanceof Error ? err.name : "unknown error");
+  return new SecurityPolicyUnavailableError();
+}
+
 export async function getSecurityPolicy(): Promise<SecurityPolicyPublic> {
-  await ensureInstanceConfig();
-  const row = await getInstanceConfig();
+  let row: InstanceConfigRow | null;
+  try {
+    // A fresh install gets its row (with defaults) from ensureInstanceConfig().
+    const ensured = await ensureInstanceConfig();
+    row = (await getInstanceConfig()) ?? ensured;
+  } catch (err) {
+    throw unavailable(err);
+  }
+  if (row?.settingsUnavailable) throw unavailable(new Error("settings row unread"));
+  return toPublicPolicy(row);
+}
+
+/** Hosted save. merge() reads strictly and changes only the fields returned here. */
+async function saveHosted(fields: Record<string, unknown>): Promise<SecurityPolicyPublic> {
+  try {
+    const { hostedInstanceConfig } = await import("@/lib/instance-config-hosted");
+    return toPublicPolicy(await hostedInstanceConfig().merge(() => fields));
+  } catch (err) {
+    throw unavailable(err);
+  }
+}
+
+function toPublicPolicy(row: InstanceConfigRow | null): SecurityPolicyPublic {
   const piiSensitivity = parsePiiSensitivityTier(row?.piiSensitivity) ?? DEFAULT_SENSITIVITY;
   const safeTerms = parseSafeTerms(row?.safeTerms);
   const pendingTier = parsePiiSensitivityTier(row?.pendingPiiSensitivity);
@@ -120,14 +155,14 @@ export async function resolveIngestScrubOptions(): Promise<{
 export async function applySecurityPolicy(opts: {
   actorUserId: string;
   piiSensitivity: PiiSensitivityTier;
-  safeTerms: SafeTerm[];
+  /** Left as saved when not sent. */
+  safeTerms?: SafeTerm[];
 }): Promise<{ policy: SecurityPolicyPublic }> {
-  await ensureInstanceConfig();
+  const terms = opts.safeTerms !== undefined ? { safeTerms: opts.safeTerms } : {};
   if (isHostedRuntime()) {
-    const { hostedInstanceConfig } = await import("@/lib/instance-config-hosted");
-    await hostedInstanceConfig().merge({
+    const policy = await saveHosted({
       piiSensitivity: opts.piiSensitivity,
-      safeTerms: opts.safeTerms,
+      ...terms,
       pendingPiiSensitivity: null,
       pendingSafeTerms: null,
       pendingProposedByUserId: null,
@@ -135,22 +170,22 @@ export async function applySecurityPolicy(opts: {
       pendingNote: null,
       updatedByUserId: opts.actorUserId,
     });
-  } else {
-    await db.instanceConfig.update({
-      where: { id: "singleton" },
-      data: {
-        piiSensitivity: opts.piiSensitivity,
-        safeTerms: opts.safeTerms,
-        pendingPiiSensitivity: null,
-        pendingSafeTerms: Prisma.DbNull,
-        pendingProposedByUserId: null,
-        pendingProposedAt: null,
-        pendingNote: null,
-        updatedByUserId: opts.actorUserId,
-      },
-    });
+    return { policy };
   }
-
+  await ensureInstanceConfig();
+  await db.instanceConfig.update({
+    where: { id: "singleton" },
+    data: {
+      piiSensitivity: opts.piiSensitivity,
+      ...terms,
+      pendingPiiSensitivity: null,
+      pendingSafeTerms: Prisma.DbNull,
+      pendingProposedByUserId: null,
+      pendingProposedAt: null,
+      pendingNote: null,
+      updatedByUserId: opts.actorUserId,
+    },
+  });
   return { policy: await getSecurityPolicy() };
 }
 
@@ -160,54 +195,32 @@ export async function proposeSecurityPolicy(opts: {
   safeTerms?: SafeTerm[];
   note?: string;
 }): Promise<SecurityPolicyPublic> {
+  const fields = {
+    pendingPiiSensitivity: opts.piiSensitivity,
+    pendingSafeTerms: opts.safeTerms ?? undefined,
+    pendingProposedByUserId: opts.actorUserId,
+    pendingProposedAt: new Date(),
+    pendingNote: opts.note?.slice(0, 500) ?? null,
+  };
+  if (isHostedRuntime()) return saveHosted(fields);
   await ensureInstanceConfig();
-  if (isHostedRuntime()) {
-    const { hostedInstanceConfig } = await import("@/lib/instance-config-hosted");
-    await hostedInstanceConfig().merge({
-      pendingPiiSensitivity: opts.piiSensitivity,
-      pendingSafeTerms: opts.safeTerms ?? undefined,
-      pendingProposedByUserId: opts.actorUserId,
-      pendingProposedAt: new Date(),
-      pendingNote: opts.note?.slice(0, 500) ?? null,
-    });
-  } else {
-    await db.instanceConfig.update({
-      where: { id: "singleton" },
-      data: {
-        pendingPiiSensitivity: opts.piiSensitivity,
-        pendingSafeTerms: opts.safeTerms ?? undefined,
-        pendingProposedByUserId: opts.actorUserId,
-        pendingProposedAt: new Date(),
-        pendingNote: opts.note?.slice(0, 500) ?? null,
-      },
-    });
-  }
+  await db.instanceConfig.update({ where: { id: "singleton" }, data: fields });
   return getSecurityPolicy();
 }
 
 export async function clearPendingProposal(): Promise<SecurityPolicyPublic> {
+  const fields = {
+    pendingPiiSensitivity: null,
+    pendingProposedByUserId: null,
+    pendingProposedAt: null,
+    pendingNote: null,
+  };
+  if (isHostedRuntime()) return saveHosted({ ...fields, pendingSafeTerms: null });
   await ensureInstanceConfig();
-  if (isHostedRuntime()) {
-    const { hostedInstanceConfig } = await import("@/lib/instance-config-hosted");
-    await hostedInstanceConfig().merge({
-      pendingPiiSensitivity: null,
-      pendingSafeTerms: null,
-      pendingProposedByUserId: null,
-      pendingProposedAt: null,
-      pendingNote: null,
-    });
-  } else {
-    await db.instanceConfig.update({
-      where: { id: "singleton" },
-      data: {
-        pendingPiiSensitivity: null,
-        pendingSafeTerms: Prisma.DbNull,
-        pendingProposedByUserId: null,
-        pendingProposedAt: null,
-        pendingNote: null,
-      },
-    });
-  }
+  await db.instanceConfig.update({
+    where: { id: "singleton" },
+    data: { ...fields, pendingSafeTerms: Prisma.DbNull },
+  });
   return getSecurityPolicy();
 }
 

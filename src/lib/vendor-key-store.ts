@@ -119,30 +119,54 @@ export function parseVendorKeyBundle(raw: unknown): VendorKeyBundle {
   return { groqApiKey: groq, extra };
 }
 
-export async function readVendorKeyBundle(): Promise<VendorKeyBundle> {
+/** The stored keys could not be read. Not the same as there being none. Carries no stored data. */
+export class VendorKeysUnreadableError extends Error {
+  constructor(reason: string) {
+    super(`The stored vendor keys could not be read (${reason}).`);
+    this.name = "VendorKeysUnreadableError";
+  }
+}
+
+function decodeStored(raw: string): VendorKeyBundle {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    // Early installs stored the Groq key on its own, without JSON.
+    if (/^gsk_[A-Za-z0-9_-]+$/.test(raw)) return { groqApiKey: raw, extra: [] };
+    throw new VendorKeysUnreadableError("the stored value is not valid");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new VendorKeysUnreadableError("the stored value is not valid");
+  }
+  return parseVendorKeyBundle(parsed);
+}
+
+/**
+ * Empty only when there really are no keys. Any other problem throws, so a caller can never
+ * save over keys it failed to read. `fresh` skips the cache (use it before writing).
+ */
+export async function readVendorKeyBundle(opts?: { fresh?: boolean }): Promise<VendorKeyBundle> {
   if (!isHostedRuntime()) return { groqApiKey: null, extra: [] };
   if (testStore !== undefined) {
     return cloneBundle(testStore ?? EMPTY);
   }
-  if (vendorKeyCacheIsLive(cache, cacheAt, Date.now())) {
+  if (!opts?.fresh && vendorKeyCacheIsLive(cache, cacheAt, Date.now())) {
     return cloneBundle(cache!);
   }
   const ref = vendorKeysRef();
   if (!ref) return { groqApiKey: null, extra: [] };
 
-  const bundle = await withRealAwsEndpoints(async () => {
+  const raw = await withRealAwsEndpoints(async () => {
     try {
-      const raw = (await readStored(ref))?.trim();
-      if (!raw) return { groqApiKey: null, extra: [] as VendorExtraKey[] };
-      try {
-        return parseVendorKeyBundle(JSON.parse(raw) as unknown);
-      } catch {
-        return { groqApiKey: raw, extra: [] as VendorExtraKey[] };
-      }
-    } catch {
-      return { groqApiKey: null, extra: [] as VendorExtraKey[] };
+      return (await readStored(ref))?.trim() ?? "";
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "unknown error";
+      if (name === "ParameterNotFound") return "";
+      throw new VendorKeysUnreadableError(name);
     }
   });
+  const bundle = raw ? decodeStored(raw) : { groqApiKey: null, extra: [] };
   if (bundleIsEmpty(bundle)) {
     cache = null;
     cacheAt = 0;

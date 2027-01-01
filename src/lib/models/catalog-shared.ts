@@ -13,6 +13,8 @@ export type CatalogModel = {
   verification?: "unverified" | "installed" | "verified" | "failed";
   checkedAt?: string;
   verificationCode?: string;
+  /** It passed a check before, but that check no longer counts (the key or region changed). */
+  needsRecheck?: boolean;
   /**
    * Bedrock only. `needs_enablement` = this region lists the model, but the AWS
    * account still has to turn it on. Chat pickers omit these; Settings still

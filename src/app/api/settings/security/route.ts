@@ -13,6 +13,11 @@ import {
 } from "@/lib/security-policy";
 import { parsePiiSensitivityTier } from "@/lib/pii";
 
+function unavailableResponse(err: unknown): Response | null {
+  if (!(err instanceof Error) || err.name !== "SecurityPolicyUnavailableError") return null;
+  return Response.json({ error: err.message }, { status: 503 });
+}
+
 export async function GET(req: NextRequest) {
   try {
     const identity = await getIdentity(req);
@@ -24,7 +29,7 @@ export async function GET(req: NextRequest) {
       canPropose: true,
     });
   } catch (err) {
-    const res = identityErrorResponse(err);
+    const res = identityErrorResponse(err) ?? unavailableResponse(err);
     if (res) return res;
     throw err;
   }
@@ -58,13 +63,11 @@ export async function PUT(req: NextRequest) {
       return Response.json({ error: termsRaw.error }, { status: 422 });
     }
 
-    const current = await getSecurityPolicy();
-    const safeTerms = termsRaw ?? current.safeTerms;
-
     const result = await applySecurityPolicy({
       actorUserId: identity.userId,
       piiSensitivity,
-      safeTerms,
+      // Only what was sent: terms left out of the request stay as saved.
+      safeTerms: termsRaw ?? undefined,
     });
     await recordAudit(identity, "security_policy.apply", { detail: `sensitivity=${piiSensitivity}` });
     return Response.json({
@@ -72,7 +75,7 @@ export async function PUT(req: NextRequest) {
       canEdit: true,
     });
   } catch (err) {
-    const res = identityErrorResponse(err);
+    const res = identityErrorResponse(err) ?? unavailableResponse(err);
     if (res) return res;
     throw err;
   }
@@ -111,7 +114,7 @@ export async function POST(req: NextRequest) {
       canEdit: isAdminRole(identity.role),
     });
   } catch (err) {
-    const res = identityErrorResponse(err);
+    const res = identityErrorResponse(err) ?? unavailableResponse(err);
     if (res) return res;
     throw err;
   }

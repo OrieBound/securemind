@@ -3,9 +3,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const patchModelAvailability = vi.fn(async () => {});
 const invalidateModelCatalogCache = vi.fn();
 
+const scopes = vi.hoisted(() => ({ value: { current: "scope-1", accepted: ["scope-1"] } as unknown }));
 vi.mock("./model-availability-store", () => ({
   patchModelAvailability: (...a: unknown[]) => patchModelAvailability(...(a as [])),
-  modelCredentialScope: vi.fn(async () => "scope-1"),
+  modelCredentialScopes: vi.fn(async () => scopes.value),
 }));
 vi.mock("./catalog", () => ({ invalidateModelCatalogCache: () => invalidateModelCatalogCache() }));
 
@@ -73,6 +74,16 @@ describe("temporary problems leave the model on the list", () => {
     patchModelAvailability.mockRejectedValueOnce(new Error("disk full"));
     const note = await retireModelAfterChatFailure({ err: deprecated, provider: "openai", model: "gpt-4-0613", userId: "u1" });
     expect(note).toBeNull();
+  });
+});
+
+describe("unreadable keys", () => {
+  it("never retires a model", async () => {
+    scopes.value = null;
+    const note = await retireModelAfterChatFailure({ err: deprecated, provider: "openai", model: "gpt-4-0613", userId: "u1" });
+    scopes.value = { current: "scope-1", accepted: ["scope-1"] };
+    expect(note).toBeNull();
+    expect(patchModelAvailability).not.toHaveBeenCalled();
   });
 });
 

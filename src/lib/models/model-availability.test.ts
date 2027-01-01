@@ -20,12 +20,26 @@ describe("model availability", () => {
     expect(buildSettingsCatalogModels({ ...empty, google: models })).toHaveLength(4);
   });
 
-  it("invalidates checks on credential change and expiry, preserving the visibility preference", () => {
+  it("invalidates checks on credential change, ages out failures, preserving the visibility preference", () => {
     expect(withModelAvailability(model, { verification }, "key-two", now).verification).toBe("unverified");
-    const expired = withModelAvailability(model, { verification, hidden: true }, "key-one", now + VERIFICATION_TTL_MS);
+    const failure = { ...verification, ok: false };
+    const expired = withModelAvailability(model, { verification: failure, hidden: true }, "key-one", now + VERIFICATION_TTL_MS);
     expect(expired.verification).toBe("unverified");
     expect(expired.hidden).toBe(true);
-    expect(withModelAvailability(model, { verification }, "key-one", now - 1).verification).toBe("unverified");
+    expect(withModelAvailability(model, { verification: failure }, "key-one", now + VERIFICATION_TTL_MS - 1).verification).toBe("failed");
+  });
+
+  it("keeps a passed check from 30 days ago", () => {
+    const later = now + 30 * 24 * 60 * 60 * 1000;
+    expect(withModelAvailability(model, { verification }, "key-one", later).verification).toBe("verified");
+  });
+
+  it("flags an old pass for a re-check after the key changes, and not when the key is unreadable", () => {
+    expect(withModelAvailability(model, { verification }, "key-two", now).needsRecheck).toBe(true);
+    expect(withModelAvailability(model, { verification: { ...verification, ok: false } }, "key-two", now).needsRecheck).toBeUndefined();
+    const unreadable = withModelAvailability(model, { verification }, null, now);
+    expect(unreadable.verification).toBe("verified");
+    expect(unreadable.needsRecheck).toBeUndefined();
   });
 
   it("separates providers with the same model id", () => {

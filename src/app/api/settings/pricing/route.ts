@@ -66,10 +66,14 @@ async function groqCatalogIds(): Promise<string[]> {
 
 async function payload(canEdit: boolean) {
   const [overrides, groqModelIds] = await Promise.all([
-    getPricingRateOverrides(),
+    getPricingRateOverrides().catch(() => null),
     groqCatalogIds(),
   ]);
-  return {
+  // Never send a table without the saved prices: saving it would erase them.
+  if (!overrides) {
+    return Response.json({ error: "Couldn't load your prices" }, { status: 503 });
+  }
+  return Response.json({
     disclaimer: COST_ESTIMATE_DISCLAIMER,
     pricing: {
       version: PRICING_BUNDLE_VERSION,
@@ -81,15 +85,13 @@ async function payload(canEdit: boolean) {
     }),
     overrideCount: Object.keys(overrides).length,
     canEdit,
-  };
+  }, { headers: { "Cache-Control": "no-store" } });
 }
 
 export async function GET(req: NextRequest) {
   try {
     const identity = await getIdentity(req);
-    return Response.json(await payload(isAdminRole(identity.role)), {
-      headers: { "Cache-Control": "no-store" },
-    });
+    return await payload(isAdminRole(identity.role));
   } catch (err) {
     const res = identityErrorResponse(err);
     if (res) return res;
@@ -111,7 +113,7 @@ export async function PUT(req: NextRequest) {
 
     if (body.reset === true) {
       await savePricingRateOverrides({}, identity.userId);
-      return Response.json(await payload(true));
+      return await payload(true);
     }
 
     const parsed = parseEditedRows(body.rates);
@@ -121,7 +123,7 @@ export async function PUT(req: NextRequest) {
 
     const map = overridesFromEditedRows(parsed.rows, UNPRICED_CLOUD_FLOOR_RATES);
     await savePricingRateOverrides(map, identity.userId);
-    return Response.json(await payload(true));
+    return await payload(true);
   } catch (err) {
     const res = identityErrorResponse(err);
     if (res) return res;

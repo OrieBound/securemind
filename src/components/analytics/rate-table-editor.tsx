@@ -70,8 +70,18 @@ export function RateTableEditor() {
   }
 
   if (!payload) {
+    // No table and no Save button until the saved prices have been read.
     return error ? (
-      <p className="text-sm text-destructive">{error}</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="text-sm text-destructive">Couldn&apos;t load your prices</p>
+        <button
+          type="button"
+          onClick={() => void load().catch(() => setError("Couldn't load your prices"))}
+          className="rounded-lg border border-border px-3 py-1.5 text-xs text-foreground hover:bg-secondary/80 cursor-pointer"
+        >
+          Retry
+        </button>
+      </div>
     ) : (
       <p className="text-sm text-muted-foreground">Loading list rates…</p>
     );
