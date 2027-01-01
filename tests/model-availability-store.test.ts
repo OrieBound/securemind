@@ -26,6 +26,18 @@ describe("model availability persistence", () => {
     expect(memory.files.has(join("/data", "model-availability.json"))).toBe(true);
     expect((await store.getModelAvailability())["google:sample"].hidden).toBe(true);
   });
+  it("keeps the newer result when an earlier check finishes late", async () => {
+    const store = await import("@/lib/models/model-availability-store");
+    const model = { id: "sample", provider: "google" as const };
+    const newer = { ok: true, checkedAt: "2026-09-08T12:00:10Z", scope: "new" };
+    await store.patchModelAvailability(model, { verification: newer }, "admin");
+    await store.patchModelAvailability(
+      model,
+      { verification: { ok: false, checkedAt: "2026-09-08T12:00:00Z", scope: "old" } },
+      "admin",
+    );
+    expect((await store.getModelAvailability())["google:sample"].verification).toEqual(newer);
+  });
   it("preserves simultaneous visibility and verification changes after module reload", async () => {
     const store = await import("@/lib/models/model-availability-store");
     const model = { id: "sample", provider: "google" as const };

@@ -177,49 +177,169 @@ function fromStored(raw: Stored): InstanceConfigRow {
   };
 }
 
-function parseStored(item: Record<string, AttributeValue> | null): InstanceConfigRow | null {
-  const json = item?.[ATTR.content]?.S;
-  if (!json) return null;
+const MERGE_ATTEMPTS = 6;
+
+const KEY_LOCK_SK = "keys#lock";
+/** How long a lock lasts if its holder dies. */
+const KEY_LOCK_TTL_MS = 20_000;
+const KEY_LOCK_WAIT_MS = 5_000;
+/** A holder closer than this to expiry must not start writing. */
+const KEY_LOCK_WRITE_MARGIN_MS = 10_000;
+
+export type KeyLock = {
+  /** False once it is too late to write safely. */
+  stillHeld(): boolean;
+  /** Frees only this holder's lock. Never throws. */
+  release(): Promise<void>;
+};
+
+function lockExpiry(json: string | undefined): number {
   try {
-    return fromStored(JSON.parse(json) as Stored);
+    const value = (JSON.parse(json ?? "") as { expiresAt?: unknown }).expiresAt;
+    return typeof value === "number" ? value : 0;
   } catch {
-    return null;
+    return 0;
   }
 }
 
+/** Null only when there is no row. A row that cannot be read throws, so it is never overwritten. */
+function parseStored(item: Record<string, AttributeValue> | null): InstanceConfigRow | null {
+  if (!item) return null;
+  const json = item[ATTR.content]?.S;
+  let stored: unknown = null;
+  try {
+    stored = json ? JSON.parse(json) : null;
+  } catch {
+    stored = null;
+  }
+  if (!stored || typeof stored !== "object" || Array.isArray(stored)) {
+    // The parse error is dropped on purpose: it can quote the stored text.
+    throw new Error("The stored instance settings could not be read.");
+  }
+  return fromStored(stored as Stored);
+}
+
+function toItem(stored: Stored): Record<string, AttributeValue> {
+  return {
+    [ATTR.userId]: { S: "instance" },
+    [ATTR.category]: { S: CATEGORY },
+    [ATTR.content]: { S: JSON.stringify(stored) },
+  };
+}
+
+/** The entries of `current` that `wanted` still lists. */
+function keptEntries(current: unknown, wanted: unknown): unknown[] | null {
+  if (!Array.isArray(current) || !Array.isArray(wanted)) return null;
+  const listed = new Set(wanted.map(entry => JSON.stringify(entry)));
+  const kept = current.filter(entry => listed.has(JSON.stringify(entry)));
+  return kept.length > 0 ? kept : null;
+}
+
+/** The settings to change, or a function that works them out from the current row. */
+export type InstanceConfigChange =
+  | Record<string, unknown>
+  | ((current: InstanceConfigRow) => Record<string, unknown>);
+
 export function createHostedInstanceConfigStore(driver: HostedDriver) {
+  const readItem = () => driver.get(PK, SK, { consistent: true });
+
   async function get(): Promise<InstanceConfigRow | null> {
-    const item = await driver.get(PK, SK);
-    return parseStored(item);
+    return parseStored(await readItem());
   }
 
   async function put(row: InstanceConfigRow): Promise<void> {
-    const stored = toStored({ ...row, id: "singleton", updatedAt: new Date() });
-    await driver.put(PK, SK, {
-      [ATTR.userId]: { S: "instance" },
-      [ATTR.category]: { S: CATEGORY },
-      [ATTR.content]: { S: JSON.stringify(stored) },
-    });
+    await driver.put(PK, SK, toItem(toStored({ ...row, id: "singleton", updatedAt: new Date() })));
   }
 
   async function ensure(): Promise<InstanceConfigRow> {
     const existing = await get();
     if (existing) return existing;
     const created = emptyInstanceConfigRow();
-    await put(created);
-    return created;
+    if (await driver.putIfAbsent(PK, SK, toItem(toStored(created)))) return created;
+    const raced = await get();
+    if (!raced) throw new Error("The instance settings could not be created.");
+    return raced;
   }
 
-  async function merge(partial: Record<string, unknown>): Promise<InstanceConfigRow> {
-    const current = await ensure();
-    const next: InstanceConfigRow = {
-      ...current,
-      ...partial,
-      id: "singleton",
-      updatedAt: new Date(),
-    } as InstanceConfigRow;
-    await put(next);
-    return next;
+  /**
+   * Change some settings. Saves only if nobody else saved since the row was read, otherwise reads
+   * again and retries, so a function `change` may run more than once.
+   */
+  async function merge(change: InstanceConfigChange): Promise<InstanceConfigRow> {
+    for (let attempt = 0; attempt < MERGE_ATTEMPTS; attempt++) {
+      if (attempt > 0) {
+        await new Promise(resolve => setTimeout(resolve, Math.random() * 40 * attempt));
+      }
+      const item = await readItem();
+      const current = parseStored(item) ?? emptyInstanceConfigRow();
+      const partial = typeof change === "function" ? change(current) : change;
+      const next = {
+        ...current,
+        ...partial,
+        id: "singleton",
+        updatedAt: new Date(),
+      } as InstanceConfigRow;
+      // Keys never go into this row. Ones left by an older version stay until explicitly cleared,
+      // so an unrelated save cannot erase them before they reach Parameter Store.
+      // A change may keep or drop what is already there, never add to it.
+      next.groqApiKey =
+        !("groqApiKey" in partial) || partial.groqApiKey === current.groqApiKey
+          ? current.groqApiKey
+          : null;
+      next.extraProviderKeys =
+        "extraProviderKeys" in partial
+          ? keptEntries(current.extraProviderKeys, partial.extraProviderKeys)
+          : current.extraProviderKeys;
+      const stored: Stored = {
+        ...toStored(next),
+        groqApiKey: next.groqApiKey,
+        extraProviderKeys: next.extraProviderKeys,
+      };
+      const previous = item ? (item[ATTR.content]?.S ?? null) : null;
+      if (await driver.putIfUnchanged(PK, SK, toItem(stored), previous)) return next;
+    }
+    throw new Error("The settings were being changed at the same time and were not saved. Try again.");
+  }
+
+  /**
+   * One saver at a time for the vendor keys, across servers: the Parameter Store write itself is
+   * unconditional. Throws when the lock stays busy.
+   */
+  async function lockKeys(): Promise<KeyLock> {
+    const owner = crypto.randomUUID();
+    const giveUpAt = Date.now() + KEY_LOCK_WAIT_MS;
+    for (;;) {
+      const item = await driver.get(PK, KEY_LOCK_SK, { consistent: true });
+      const previous = item ? (item[ATTR.content]?.S ?? "") : null;
+      if (previous === null || lockExpiry(previous) <= Date.now()) {
+        const expiresAt = Date.now() + KEY_LOCK_TTL_MS;
+        const mine = JSON.stringify({ owner, expiresAt });
+        const lockItem = (content: string) => ({
+          [ATTR.userId]: { S: "instance" },
+          [ATTR.category]: { S: CATEGORY },
+          [ATTR.content]: { S: content },
+        });
+        if (await driver.putIfUnchanged(PK, KEY_LOCK_SK, lockItem(mine), previous)) {
+          return {
+            stillHeld: () => Date.now() < expiresAt - KEY_LOCK_WRITE_MARGIN_MS,
+            async release() {
+              try {
+                // Conditional on our own content, so a newer holder is left alone.
+                const free = JSON.stringify({ owner, expiresAt: 0 });
+                await driver.putIfUnchanged(PK, KEY_LOCK_SK, lockItem(free), mine);
+              } catch (err) {
+                console.warn(
+                  "[instance-config] key lock not released, it will expire:",
+                  err instanceof Error ? err.name : "unknown error",
+                );
+              }
+            },
+          };
+        }
+      }
+      if (Date.now() >= giveUpAt) throw new Error("Another key save is still in progress.");
+      await new Promise(resolve => setTimeout(resolve, 50 + Math.random() * 200));
+    }
   }
 
   /** One-time lock for the first-run claim. True for exactly one caller. */
@@ -235,7 +355,7 @@ export function createHostedInstanceConfigStore(driver: HostedDriver) {
     await driver.delete(PK, "claim#lock");
   }
 
-  return { get, put, ensure, merge, reserveClaim, releaseClaim };
+  return { get, put, ensure, merge, lockKeys, reserveClaim, releaseClaim };
 }
 
 export type HostedInstanceConfigStore = ReturnType<typeof createHostedInstanceConfigStore>;

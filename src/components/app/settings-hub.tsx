@@ -677,6 +677,8 @@ export function SettingsHub({
   onAcceptPendingSecurity,
   onDismissPendingSecurity,
   securityNotice = null,
+  securityLoadFailed = false,
+  onRetrySecurity,
   onProvidersChanged,
 }: {
   section: SettingsSection;
@@ -709,6 +711,9 @@ export function SettingsHub({
   onAcceptPendingSecurity?: () => void;
   onDismissPendingSecurity?: () => void;
   securityNotice?: string | null;
+  /** The stored policy could not be loaded, so nothing about it is shown or saved. */
+  securityLoadFailed?: boolean;
+  onRetrySecurity?: () => void;
   /** Re-probe chatReady after Bedrock / vendor save. */
   onProvidersChanged?: () => void;
 }) {
@@ -862,7 +867,20 @@ export function SettingsHub({
 
           {section === "appearance" && <AppearanceSettings />}
 
-          {section === "workspace" && (
+          {section === "workspace" && securityLoadFailed && (
+            <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-100">
+              <span>Couldn&apos;t load the security policy</span>
+              <button
+                type="button"
+                onClick={() => onRetrySecurity?.()}
+                className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-semibold hover:bg-amber-500/25 cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {section === "workspace" && !securityLoadFailed && (
             <div className="space-y-6">
               <div>
                 <h3 className="text-section mb-1.5">Detection sensitivity</h3>

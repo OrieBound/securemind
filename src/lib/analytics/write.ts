@@ -112,7 +112,12 @@ export async function recordInferenceEvent(input: InferenceEventInput): Promise<
 
   // Ollama is $0 without tokens; cloud providers need token counts for a list estimate.
   const provider = input.provider.toLowerCase();
-  const rateOverrides = provider === "ollama" ? undefined : await getPricingRateOverrides();
+  const rateOverrides = provider === "ollama"
+    ? undefined
+    : await getPricingRateOverrides().catch(() => {
+        console.warn("[analytics] saved price overrides could not be read; using list prices");
+        return undefined;
+      });
   if (provider === "ollama") {
     const est = estimateInferenceCost({
       provider,

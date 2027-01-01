@@ -12,10 +12,9 @@ import { streamAnthropicChat } from "@/lib/models/anthropic";
 import { streamGoogleChat } from "@/lib/models/google";
 import { streamXaiChat } from "@/lib/models/xai";
 import type { ChatMessage, ModelProvider } from "@/lib/models/types";
-import { diagnoseModelTestError } from "@/lib/models/test-diagnose";
-import { modelCredentialScope, patchModelAvailability } from "@/lib/models/model-availability-store";
+import { diagnoseModelTestError, isModelUnusableCode } from "@/lib/models/test-diagnose";
+import { modelCredentialScopes, patchModelAvailability } from "@/lib/models/model-availability-store";
 import { invalidateModelCatalogCache } from "@/lib/models/catalog";
-import { isAccountWideSetupStop } from "@/lib/models/setup-check";
 
 const MAX_SAMPLE_CHARS = 80;
 const TIMEOUT_MS = 30_000;
@@ -51,11 +50,6 @@ export async function checkModelReachability(opts: {
   providerHint?: string;
   signal?: AbortSignal;
   userId: string;
-  /**
-   * Test button stores every result. The setup sweep skips account-wide
-   * failures so a later check can retry after credits or connectivity return.
-   */
-  persistAccountWide?: boolean;
   /** Setup sweep leaves the catalog cache alone and refreshes once at the end. */
   touchCatalogCache?: boolean;
 }): Promise<ReachabilityResult> {
@@ -74,14 +68,17 @@ export async function checkModelReachability(opts: {
   }
 
   const started = Date.now();
-  const scope = await modelCredentialScope(allowed.provider);
-  const saveCheck = async (ok: boolean, code?: string, message?: string) => {
-    const skip =
-      opts.persistAccountWide === false &&
-      (code === "throttled" || isAccountWideSetupStop(code, message));
-    if (skip) return;
+  const scopes = await modelCredentialScopes(allowed.provider);
+  // A passed check, or proof that the model cannot be used here, is saved. A temporary failure
+  // (rate limit, billing, timeout, outage, empty reply) leaves the earlier record as it was.
+  // `empty_response` counts as temporary: the stream readers drop in-stream error events, so an
+  // overloaded provider also looks like an empty reply.
+  const saveCheck = async (ok: boolean, code?: string) => {
+    if (!scopes || (!ok && !isModelUnusableCode(code))) return;
+    // The key or region changed while the model was answering: this result is about the old one.
+    if ((await modelCredentialScopes(allowed.provider))?.current !== scopes.current) return;
     await patchModelAvailability({ id: allowed.model, provider: allowed.provider }, {
-      verification: { ok, code, scope, checkedAt: new Date().toISOString() },
+      verification: { ok, code, scope: scopes.current, checkedAt: new Date(started).toISOString() },
     }, opts.userId);
     if (opts.touchCatalogCache !== false) invalidateModelCatalogCache();
   };
@@ -137,7 +134,7 @@ export async function checkModelReachability(opts: {
     };
   } catch (err) {
     const d = diagnoseModelTestError(err, allowed.provider, allowed.model);
-    await saveCheck(false, d.code, d.message);
+    await saveCheck(false, d.code);
     return {
       ok: false,
       modelId: allowed.model,

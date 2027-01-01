@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import { SelectMenu } from "@/components/ui/select-menu";
 import {
   buildSettingsCatalogModels,
+  CatalogLoadNotice,
   chatSelectableModels,
   useModelCatalog,
   useModelTester,
@@ -91,6 +92,8 @@ type ProviderStatus = {
   externalRiskAckAt: string | null;
   voiceSttChoice?: VoiceSttChoice | null;
   canEdit: boolean;
+  /** Saved vendor keys could not be read just now. */
+  keysUnavailable?: boolean;
   role: "super_admin" | "admin" | "member";
   aws: AwsStatus;
   keys: KeyInventoryItem[];
@@ -123,22 +126,23 @@ const CONNECTIONS_THEME = {
   surface: "border-foreground/15 bg-foreground/[0.06]",
 } as const;
 
+type SetupProvider = WiredVendorKind | "bedrock";
+const NO_MODELS: CatalogModel[] = [];
+
 type SettingsModuleId = "tiers" | "vendor" | "bedrock" | "local" | "models" | "voice" | "tasks";
 
 export function InferenceSettings(props: Props) {
   const complexityTiers = props.complexityTiers;
   const onProvidersChanged = props.onProvidersChanged;
   const [status, setStatus] = useState<ProviderStatus | null>(null);
-  const [groq, setGroq] = useState<CatalogModel[]>([]);
-  const [, setBedrock] = useState<CatalogModel[]>([]);
-  const [ollama, setOllama] = useState<CatalogModel[]>([]);
-  const [openai, setOpenai] = useState<CatalogModel[]>([]);
-  const [anthropic, setAnthropic] = useState<CatalogModel[]>([]);
-  const [google, setGoogle] = useState<CatalogModel[]>([]);
-  const [xai, setXai] = useState<CatalogModel[]>([]);
-  const [errors, setErrors] = useState<string[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [providersReady, setProvidersReady] = useState(false);
+  const [providersFailed, setProvidersFailed] = useState(false);
+  const [providersRetrying, setProvidersRetrying] = useState(false);
+  const providerSequence = useRef(0);
+  const [keyError, setKeyError] = useState<string | null>(null);
+  /** How many Bedrock models a check would test, as the server counts them. */
+  const [bedrockCount, setBedrockCount] = useState<{ remaining: number } | { error: string } | null>(null);
+  const [bedrockCountRetry, setBedrockCountRetry] = useState(0);
+  const [bedrockCheckNote, setBedrockCheckNote] = useState<string | null>(null);
   const [refreshingModule, setRefreshingModule] = useState<SettingsModuleId | null>(null);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
@@ -162,7 +166,7 @@ export function InferenceSettings(props: Props) {
   const [keyLabel, setKeyLabel] = useState("");
   const [voiceSetupOpen, setVoiceSetupOpen] = useState(false);
   const [setupRun, setSetupRun] = useState<{
-    provider: WiredVendorKind;
+    provider: SetupProvider;
     done: number;
     total: number;
   } | null>(null);
@@ -199,138 +203,74 @@ export function InferenceSettings(props: Props) {
     });
   }, []);
 
-  const applyCatalog = useCallback((c: {
-    groq: CatalogModel[];
-    bedrock: CatalogModel[];
-    ollama: CatalogModel[];
-    openai: CatalogModel[];
-    anthropic: CatalogModel[];
-    google: CatalogModel[];
-    xai?: CatalogModel[];
-    errors: string[];
-  }) => {
-    setGroq(c.groq);
-    setBedrock(c.bedrock);
-    setOllama(c.ollama);
-    setOpenai(c.openai ?? []);
-    setAnthropic(c.anthropic ?? []);
-    setGoogle(c.google ?? []);
-    setXai(c.xai ?? []);
-    setErrors(c.errors ?? []);
-  }, []);
-
-  /**
-   * Re-fetch provider status and/or model catalog for one module (or the whole page).
-   * Bedrock uses ?recheck=1 so AWS chain / SSO changes show up without a browser reload.
-   */
-  const refresh = useCallback(async (opts?: {
-    recheckAws?: boolean;
-    providers?: boolean;
-    catalog?: boolean;
-    /** When set, only that module shows a spinner — page content stays visible. */
-    module?: SettingsModuleId | null;
-  }) => {
-    const {
-      recheckAws = false,
-      providers = true,
-      catalog = true,
-      module = null,
-    } = opts ?? {};
-
-    if (module) setRefreshingModule(module);
-    else setLoading(true);
-
+  /** False when the settings could not be loaded; what is on screen stays. */
+  const loadProviders = useCallback(async (recheckAws = false): Promise<boolean> => {
+    const sequence = ++providerSequence.current;
     try {
-      if (providers) {
-        const pRes = await fetch(
-          `/api/settings/providers${recheckAws ? "?recheck=1" : ""}`,
-          { credentials: "same-origin" },
-        );
-        if (pRes.ok) {
-          applyProviderStatus((await pRes.json()) as ProviderStatus);
-          setProvidersReady(true);
-        }
-      }
-      if (catalog) {
-        const cRes = await fetch(
-          `/api/models/catalog${recheckAws || module ? "?fresh=1" : ""}`,
-          { credentials: "same-origin" },
-        );
-        if (cRes.ok) {
-          applyCatalog(
-            (await cRes.json()) as {
-              groq: CatalogModel[];
-              bedrock: CatalogModel[];
-              ollama: CatalogModel[];
-              openai: CatalogModel[];
-              anthropic: CatalogModel[];
-              google: CatalogModel[];
-              xai: CatalogModel[];
-              errors: string[];
-            },
-          );
-        }
-      }
-    } finally {
-      if (module) setRefreshingModule(null);
-      else setLoading(false);
+      const res = await fetch(
+        `/api/settings/providers${recheckAws ? "?recheck=1" : ""}`,
+        { credentials: "same-origin" },
+      );
+      if (!res.ok) throw new Error();
+      const data = (await res.json()) as ProviderStatus;
+      if (sequence !== providerSequence.current) return true;
+      applyProviderStatus(data);
+      setProvidersFailed(false);
+      return true;
+    } catch {
+      if (sequence === providerSequence.current) setProvidersFailed(true);
+      return false;
     }
-  }, [applyCatalog, applyProviderStatus]);
+  }, [applyProviderStatus]);
+
+  const { refresh: refreshCatalog, reload: reloadCatalog } = sharedCatalog;
+
+  const retryProviders = useCallback(async () => {
+    setProvidersRetrying(true);
+    const ok = await loadProviders();
+    setProvidersRetrying(false);
+    if (ok) void refreshCatalog();
+  }, [loadProviders, refreshCatalog]);
 
   const refreshModule = useCallback(
     async (id: SettingsModuleId) => {
       setNote(null);
-      switch (id) {
-        case "vendor":
-          // Consent + stored keys; catalog so Groq counts update after a new key.
-          await refresh({ module: id, providers: true, catalog: true, recheckAws: false });
-          await sharedCatalog.refresh();
-          setNote("Vendor APIs refreshed");
-          break;
-        case "bedrock":
-          // Full AWS host re-check (profiles, caller identity, billable gate).
-          await refresh({ module: id, providers: true, catalog: true, recheckAws: true });
-          await sharedCatalog.refresh();
-          setNote("Bedrock status refreshed");
-          break;
-        case "local":
-          // Re-probe Ollama reachability via catalog.
-          await refresh({ module: id, providers: true, catalog: true, recheckAws: false });
-          await sharedCatalog.refresh();
-          setNote("Local models refreshed");
-          break;
-        case "voice":
-          await refresh({ module: id, providers: true, catalog: false, recheckAws: false });
-          setNote("Voice transcription refreshed");
-          break;
-        case "tasks":
-          await sharedCatalog.refresh();
-          setNote("Task models refreshed");
-          break;
-        case "tiers":
-        case "models":
-          await refresh({ module: id, providers: true, catalog: true, recheckAws: false });
-          await sharedCatalog.refresh();
-          setNote("Model catalog refreshed");
-          break;
-      }
+      setRefreshingModule(id);
+      // Providers first: a Bedrock re-check reprobes the AWS chain before the list is read.
+      const providersOk = id === "tasks" || (await loadProviders(id === "bedrock"));
+      const catalogOk = id === "voice" || Boolean(await refreshCatalog());
+      setRefreshingModule(null);
+      const done: Partial<Record<SettingsModuleId, string>> = {
+        vendor: "Vendor APIs refreshed",
+        bedrock: "Bedrock status refreshed",
+        local: "Local models refreshed",
+        voice: "Voice transcription refreshed",
+        tasks: "Task models refreshed",
+      };
+      setNote(providersOk && catalogOk
+        ? done[id] ?? "Model catalog refreshed"
+        : "Couldn't refresh. Showing what loaded last.");
     },
-    [refresh, sharedCatalog.refresh],
+    [loadProviders, refreshCatalog],
   );
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    void loadProviders();
+    void reloadCatalog();
+  }, [loadProviders, reloadCatalog]);
 
   useEffect(() => () => {
     setupCancel.current = true;
   }, []);
 
-  const runSetupCheck = useCallback(async (provider: WiredVendorKind, recheck = false) => {
+  const runSetupCheck = useCallback(async (provider: SetupProvider, recheck = false) => {
+    const report = provider === "bedrock" ? setBedrockCheckNote : setNote;
     const startedAt = Date.now();
     setupCancel.current = false;
     setSetupRun({ provider, done: 0, total: 0 });
-    setNote(recheck ? "Re-checking this key. Each model that failed before is tried once more." : "Checking which models this key can use. Each model is tried once.");
+    report(recheck ? "Re-checking this key. Each model that failed before is tried once more." : provider === "bedrock"
+        ? "Checking which Bedrock models answer. Each model is tried once."
+        : "Checking which models this key can use. Each model is tried once.");
     let checked = 0;
     let ready = 0;
     let throttles = 0;
@@ -355,23 +295,23 @@ export function InferenceSettings(props: Props) {
         try {
           data = await res.json();
         } catch {
-          setNote("Could not check model access.");
+          report("Could not check model access.");
           return;
         }
         if (!res.ok) {
-          setNote(data.error ?? "Could not check model access.");
+          report(data.error ?? "Could not check model access.");
           return;
         }
         if (data.stopped) {
-          setNote(data.message ?? "This account cannot run models yet. The rest were left unchecked.");
+          report(data.message ?? "This account cannot run models yet. The rest were left unchecked.");
           return;
         }
         if (data.done) {
-          setNote(
+          report(
             ready > 0
               ? `${ready} models are ready for chat.`
               : checked === 0
-                ? "These models were already checked for this key."
+                ? "These models were already checked."
                 : "No listed model answered. They stay out of the chat menus.",
           );
           return;
@@ -386,7 +326,7 @@ export function InferenceSettings(props: Props) {
         if (data.code === "throttled") {
           throttles += 1;
           if (throttles >= 3) {
-            setNote("The provider is rate limiting the check. Press Check access again in a moment.");
+            report("The provider is rate limiting the check. Press Check access again in a moment.");
             return;
           }
           await new Promise(resolve => setTimeout(resolve, 3000));
@@ -395,13 +335,12 @@ export function InferenceSettings(props: Props) {
         }
       }
     } catch (err) {
-      setNote(err instanceof Error ? err.message : "Could not check model access.");
+      report(err instanceof Error ? err.message : "Could not check model access.");
     } finally {
       setSetupRun(null);
-      await refresh({ providers: false, catalog: true, module: "models" });
-      await sharedCatalog.refresh();
+      await refreshCatalog();
     }
-  }, [refresh, sharedCatalog]);
+  }, [refreshCatalog]);
 
   useEffect(() => {
     if (pickedProviderDefault.current) return;
@@ -416,14 +355,16 @@ export function InferenceSettings(props: Props) {
     }
   }, []);
 
-  useEffect(() => {
-    void sharedCatalog.ensureLoaded();
-  }, [sharedCatalog.ensureLoaded]);
-
   async function save(body: Record<string, unknown>, okMsg: string) {
     setBusy(true);
     setNote(null);
+    setKeyError(null);
     let sweep: WiredVendorKind | null = null;
+    const keyChange = "addKey" in body || "removeKeyId" in body;
+    const fail = (message: string) => {
+      (keyChange ? setKeyError : setNote)(message);
+      setRiskAck(Boolean(status?.externalRiskAckAt));
+    };
     try {
       const res = await fetch("/api/settings/providers", {
         method: "PUT",
@@ -435,44 +376,31 @@ export function InferenceSettings(props: Props) {
       try {
         data = (await res.json()) as { error?: string } & Partial<ProviderStatus>;
       } catch {
-        setNote(res.ok ? okMsg : `Save failed (HTTP ${res.status}).`);
+        if (res.ok) setNote(okMsg);
+        else fail(`Save failed (HTTP ${res.status}).`);
         return;
       }
       if (!res.ok) {
-        setNote(data.error ?? `Save failed (HTTP ${res.status}).`);
+        fail(data.error ?? `Save failed (HTTP ${res.status}).`);
         return;
       }
       setStatus(data as ProviderStatus);
       setKeyDraft("");
       setKeyLabel("");
-      await refresh();
-      await sharedCatalog.refresh();
+      await loadProviders();
+      const fresh = await refreshCatalog();
       const addedGroq =
         (typeof body.addKey === "object" &&
           body.addKey &&
           (body.addKey as { kind?: string }).kind === "groq") ||
         typeof body.groqApiKey === "string";
-      if (addedGroq) {
-        try {
-          const catRes = await fetch("/api/models/catalog?fresh=1", { credentials: "same-origin" });
-          if (catRes.ok) {
-            const cat = (await catRes.json()) as {
-              groq: CatalogModel[];
-              errors?: string[];
-            };
-            applyCatalog(cat as Parameters<typeof applyCatalog>[0]);
-            if ((cat.groq?.length ?? 0) === 0) {
-              const detail = cat.errors?.length
-                ? formatGroqConnectivityError(new Error(cat.errors.join(" ")))
-                : formatGroqConnectivityError(new Error("Groq returned no text models."));
-              setNote(`Key saved, but Groq is not reachable yet — ${detail}`);
-              onProvidersChanged?.();
-              return;
-            }
-          }
-        } catch {
-          /* refresh already ran */
-        }
+      if (addedGroq && fresh && fresh.groq.length === 0) {
+        const detail = fresh.errors?.length
+          ? formatGroqConnectivityError(new Error(fresh.errors.join(" ")))
+          : formatGroqConnectivityError(new Error("Groq returned no text models."));
+        setNote(`Key saved, but Groq is not reachable yet — ${detail}`);
+        onProvidersChanged?.();
+        return;
       }
       const addedKind =
         typeof body.addKey === "object" && body.addKey
@@ -482,7 +410,7 @@ export function InferenceSettings(props: Props) {
       if (!sweep) setNote(okMsg);
       onProvidersChanged?.();
     } catch (err) {
-      setNote(err instanceof Error ? err.message : "Could not save provider settings.");
+      fail(err instanceof Error ? err.message : "Could not save provider settings.");
     } finally {
       setBusy(false);
     }
@@ -502,8 +430,15 @@ export function InferenceSettings(props: Props) {
     [sharedCatalog.catalog],
   );
 
+  const { hasList, failed: catalogFailed, loading: catalogLoading } = sharedCatalog;
+  const noList = catalogFailed && !hasList;
+  const providerErrors = sharedCatalog.catalog.providerErrors ?? {};
+  const keysUnavailable = Boolean(status?.keysUnavailable);
+  const errors = sharedCatalog.catalog.errors;
+  const groq = sharedCatalog.catalog.groq;
+  const ollama = sharedCatalog.catalog.ollama ?? NO_MODELS;
   const blockedVendorNotice = useMemo(() => {
-    if (riskAck) return null;
+    if (riskAck || !hasList) return null;
     const labels: string[] = [];
     const check = (
       catalog: "google" | "openai" | "anthropic" | "xai",
@@ -522,7 +457,7 @@ export function InferenceSettings(props: Props) {
     if (labels.length === 0) return null;
     const verb = labels.length === 1 ? "is" : "are";
     return `${labels.join(", ")} ${verb} configured in Connections, but Vendor APIs are not allowed, so those models are not listed yet. Allow Vendor APIs above to include them.`;
-  }, [riskAck, keys, sharedCatalog.catalog.google.length, sharedCatalog.catalog.openai.length, sharedCatalog.catalog.anthropic.length, sharedCatalog.catalog.xai]);
+  }, [riskAck, hasList, keys, sharedCatalog.catalog.google.length, sharedCatalog.catalog.openai.length, sharedCatalog.catalog.anthropic.length, sharedCatalog.catalog.xai]);
 
   const ollamaChatModels = useMemo(
     () => chatSelectableModels(ollama),
@@ -558,7 +493,7 @@ export function InferenceSettings(props: Props) {
       }
       if (!done) missed.push(family.label);
     }
-    await sharedCatalog.refresh();
+    await refreshCatalog();
     const needConsole = recommendedNeedingConsole(allModels);
     const parts: string[] = [];
     if (added.length > 0) parts.push(`Added to chat: ${added.join(", ")}.`);
@@ -569,7 +504,7 @@ export function InferenceSettings(props: Props) {
       parts.push(`${needConsole.join(" and ")} must be turned on in the Bedrock console first.`);
     }
     setRecommendedRun({ busy: false, message: parts.join(" ") || "Nothing to add." });
-  }, [allModels, test, sharedCatalog]);
+  }, [allModels, test, refreshCatalog]);
 
   function openAvailableModels(provider: "groq" | "google" | "openai" | "anthropic" | "xai") {
     setModelFilter(provider);
@@ -604,6 +539,34 @@ export function InferenceSettings(props: Props) {
       !aws.lockedByEnvironment &&
       (hosted || (aws.detected && !aws.looksLikeFloci && status?.bedrockRegion)),
   );
+  const countBedrock = openModule === "bedrock" && canEdit && bedrockReady && hasList && !setupRun;
+  useEffect(() => {
+    if (!countBedrock) return;
+    let live = true;
+    const failed = "Couldn't count the models to check.";
+    fetch("/api/models/verify-setup", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: "bedrock", countOnly: true }),
+    })
+      .then(async res => {
+        const data = (await res.json()) as { remaining?: number; stopped?: boolean; message?: string | null; error?: string };
+        if (!live) return;
+        if (!res.ok || data.stopped || typeof data.remaining !== "number") {
+          setBedrockCount({ error: data.error ?? data.message ?? failed });
+        } else {
+          setBedrockCount({ remaining: data.remaining });
+        }
+      })
+      .catch(() => {
+        if (live) setBedrockCount({ error: failed });
+      });
+    return () => {
+      live = false;
+    };
+  }, [countBedrock, sharedCatalog.catalog, bedrockCountRetry]);
+  const bedrockPending = bedrockCount && "remaining" in bedrockCount ? bedrockCount.remaining : 0;
   const ollamaKey = localAwsKeys.find(k => k.catalog === "ollama");
   const ollamaChatCount = ollamaChatModels.length;
   const ollamaEmbedCount = ollamaEmbedModels.length;
@@ -616,17 +579,14 @@ export function InferenceSettings(props: Props) {
     setOpenModule(prev => (prev === id ? null : id));
   }
 
-  if (!providersReady) {
-    return <InferenceSettingsSkeleton />;
-  }
-
   if (!status) {
+    if (!providersFailed || providersRetrying) return <InferenceSettingsSkeleton />;
     return (
-      <div className="rounded-xl border border-border bg-card px-4 py-6 text-center space-y-3">
+      <div role="alert" className="rounded-xl border border-border bg-card px-4 py-6 text-center space-y-3">
         <p className="text-sm text-foreground/70">Could not load provider settings.</p>
         <button
           type="button"
-          onClick={() => void refresh()}
+          onClick={() => void retryProviders()}
           className="inline-flex items-center justify-center rounded-lg px-4 py-2 text-sm font-semibold bg-primary text-primary-foreground hover:bg-[var(--primary-hover)] cursor-pointer"
         >
           Retry
@@ -637,6 +597,33 @@ export function InferenceSettings(props: Props) {
 
   return (
     <div className="flex flex-col gap-3">
+      {(keysUnavailable || providersFailed) && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[0.75rem] text-amber-100">
+          <span>
+            {keysUnavailable
+              ? "Saved keys couldn't be read just now. They haven't been deleted. Try again in a moment."
+              : "Couldn't refresh settings. Showing what loaded last."}
+          </span>
+          <button
+            type="button"
+            disabled={providersRetrying}
+            onClick={() => void retryProviders()}
+            className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-semibold hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
+          >
+            {providersRetrying ? "Retrying…" : "Retry"}
+          </button>
+        </div>
+      )}
+      <CatalogLoadNotice
+        failed={catalogFailed}
+        hasList={hasList}
+        loading={catalogLoading}
+        onRetry={() => void refreshCatalog()}
+      />
+      <p role="status" className="sr-only">
+        {setupRun && setupRun.total > 0 ? `Checking access: ${setupRun.done} of ${setupRun.total}` : ""}
+      </p>
+
       {status.role !== "super_admin" && status.role !== "admin" && (
         <AdminOnlyNotice>
           This page is view-only for members. An Admin adds connections and keys, tests and hides models, and chooses
@@ -658,6 +645,7 @@ export function InferenceSettings(props: Props) {
         title="Your models"
         subtitle={(() => {
           const g = partitionModels(allModels);
+          if (noList) return "Couldn't load models";
           if (allModels.length === 0) return "Chat models from every configured credential";
           const parts = [`${g.inMenus.length} in chat`];
           if (g.notChecked.length > 0) parts.push(`${g.notChecked.length} to add`);
@@ -666,8 +654,10 @@ export function InferenceSettings(props: Props) {
         })()}
         badge={
           <ModuleBadge tone={inMenuModels.length > 0 ? "ok" : "neutral"}>
-            {sharedCatalog.loading || loading || refreshingModule === "models"
+            {catalogLoading || refreshingModule === "models"
               ? "…"
+              : noList
+              ? "Unavailable"
               : inMenuModels.length > 0
                 ? `${inMenuModels.length} in chat`
                 : `${allModels.length} listed`}
@@ -675,10 +665,13 @@ export function InferenceSettings(props: Props) {
         }
         theme={CATALOG_THEME}
       >
+        {!hasList ? (
+          <p className="text-sm text-foreground/60">{noList ? "Couldn't load models. Press Retry above." : "Loading models…"}</p>
+        ) : (
         <ModelInventory
           models={allModels}
-          loading={sharedCatalog.loading || loading}
-          errors={[...new Set([...errors, ...sharedCatalog.catalog.errors])]}
+          loading={catalogLoading}
+          errors={[...new Set(errors)]}
           complexityTiers={complexityTiers}
           onTest={canEdit ? m => void test(m) : undefined}
           onEnableRecommendedBedrock={canEdit ? () => void enableRecommendedBedrock() : undefined}
@@ -695,7 +688,7 @@ export function InferenceSettings(props: Props) {
               body: JSON.stringify({ modelId: m.id, provider: m.provider, hidden: !m.hidden }),
             });
             if (!res.ok) throw new Error("Could not save model visibility");
-            await sharedCatalog.refresh();
+            await refreshCatalog();
           } : undefined}
           results={results}
           blockedNotice={blockedVendorNotice}
@@ -706,6 +699,7 @@ export function InferenceSettings(props: Props) {
           view={inventoryView}
           onViewChange={setInventoryView}
         />
+        )}
       </SettingsModule>
 
       <SettingsModule
@@ -830,7 +824,7 @@ export function InferenceSettings(props: Props) {
                     onChange={e => setKeyDraft(e.target.value)}
                     placeholder="Paste a vendor API key (Groq, Gemini, Grok, OpenAI…)"
                     autoComplete="off"
-                    disabled={busy}
+                    disabled={busy || keysUnavailable}
                     className="w-full h-11 rounded-lg border border-[var(--primary-border)] bg-card px-3 text-sm font-mono text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50 disabled:cursor-not-allowed"
                   />
                   {keyDraft.trim() && (
@@ -870,7 +864,7 @@ export function InferenceSettings(props: Props) {
                     )}
                   <button
                     type="button"
-                    disabled={busy || !keyDraft.trim() || rejected}
+                    disabled={busy || keysUnavailable || !keyDraft.trim() || rejected}
                     onClick={() =>
                       void save(
                         {
@@ -898,14 +892,27 @@ export function InferenceSettings(props: Props) {
                   </button>
                 </div>
               )}
+              {keyError && (
+                <p role="alert" className="text-sm text-amber-200 leading-relaxed">{keyError}</p>
+              )}
               <SupportedVendorsPanel
+                keysUnavailable={keysUnavailable}
+                listState={hasList ? "ready" : noList ? "failed" : "loading"}
+                providerErrors={providerErrors}
+                recheckCounts={{
+                  groq: allModels.filter(m => m.provider === "groq" && m.needsRecheck).length,
+                  openai: allModels.filter(m => m.provider === "openai" && m.needsRecheck).length,
+                  anthropic: allModels.filter(m => m.provider === "anthropic" && m.needsRecheck).length,
+                  google: allModels.filter(m => m.provider === "google" && m.needsRecheck).length,
+                  xai: allModels.filter(m => m.provider === "xai" && m.needsRecheck).length,
+                }}
                 keys={vendorKeys}
                 modelCounts={{
                   groq: groq.length,
-                  openai: openai.length,
-                  anthropic: anthropic.length,
-                  google: google.length,
-                  xai: xai.length,
+                  openai: sharedCatalog.catalog.openai.length,
+                  anthropic: sharedCatalog.catalog.anthropic.length,
+                  google: sharedCatalog.catalog.google.length,
+                  xai: sharedCatalog.catalog.xai?.length ?? 0,
                 }}
                 catalogErrors={errors}
                 riskAck={riskAck}
@@ -939,7 +946,7 @@ export function InferenceSettings(props: Props) {
                 onRemove={k => void save({ removeKeyId: k.id }, `Removed ${k.label}`)}
               />
 
-              {vendorKeys.some(k => k.catalog === "groq") && groq.length === 0 && (
+              {vendorKeys.some(k => k.catalog === "groq") && hasList && !providerErrors.groq && groq.length === 0 && (
                 <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.08] px-3 py-2.5 space-y-2">
                   <p className="text-[0.68rem] font-medium text-amber-200">
                     Groq key saved, but no models loaded
@@ -953,18 +960,15 @@ export function InferenceSettings(props: Props) {
                   {canEdit && (
                     <button
                       type="button"
-                      disabled={busy || refreshingModule === "vendor"}
-                      onClick={() => void (async () => {
-                        await refresh({ module: "vendor", providers: false, catalog: true });
-                        await sharedCatalog.refresh();
-                      })()}
+                      disabled={busy || catalogLoading}
+                      onClick={() => void refreshCatalog()}
                       className={cn(
                         "inline-flex items-center rounded-md border border-amber-500/40 bg-amber-500/15",
                         "px-2.5 py-1 text-[0.68rem] font-semibold text-amber-100",
                         "hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer",
                       )}
                     >
-                      {refreshingModule === "vendor" ? "Checking…" : "Check key"}
+                      {catalogLoading ? "Checking…" : "Check key"}
                     </button>
                   )}
                 </div>
@@ -986,14 +990,52 @@ export function InferenceSettings(props: Props) {
         title="Amazon Bedrock"
         subtitle="Bedrock requests run in your AWS account and may incur AWS usage charges."
         badge={
-          <ModuleBadge tone={bedrockReady ? "ok" : "warn"}>
-            {bedrockReady ? "Ready" : "Not ready"}
+          <ModuleBadge tone={bedrockReady && !providerErrors.bedrock ? "ok" : "warn"}>
+            {providerErrors.bedrock ? "Couldn't list models" : bedrockReady ? "Ready" : "Not ready"}
           </ModuleBadge>
         }
         theme={PROVIDER_THEME.bedrock}
       >
         {!canEdit && <AdminOnlyNotice compact />}
         <div className="space-y-3">
+            {providerErrors.bedrock && (
+              <p role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-100 break-words">
+                Couldn&apos;t list models. {providerErrors.bedrock}
+              </p>
+            )}
+            {canEdit && bedrockReady && bedrockCount && "error" in bedrockCount && (
+              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-100">
+                <span>{bedrockCount.error}</span>
+                <button
+                  type="button"
+                  onClick={() => setBedrockCountRetry(n => n + 1)}
+                  className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-semibold cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {canEdit && bedrockReady && (bedrockPending > 0 || setupRun?.provider === "bedrock") && (
+              <div className="rounded-lg border border-indigo-400/35 bg-indigo-500/[0.08] px-3 py-3 space-y-2">
+                <p id="bedrock-check-cost" className="text-sm text-foreground/75 leading-relaxed">
+                  Check access tries {bedrockPending} model{bedrockPending === 1 ? "" : "s"}, once each. AWS charges a small amount for each test.
+                </p>
+                <button
+                  type="button"
+                  aria-describedby="bedrock-check-cost"
+                  disabled={busy || setupRun !== null}
+                  onClick={() => void runSetupCheck("bedrock")}
+                  className="inline-flex items-center rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-3 py-2 text-sm font-semibold text-indigo-100 hover:bg-indigo-500/25 disabled:opacity-45 cursor-pointer"
+                >
+                  {setupRun?.provider !== "bedrock"
+                    ? "Check access"
+                    : setupRun.total > 0
+                      ? `Checking ${setupRun.done} of ${setupRun.total}…`
+                      : "Checking access…"}
+                </button>
+              </div>
+            )}
+            <p role="status" className={bedrockCheckNote ? "text-sm text-foreground/75" : "sr-only"}>{bedrockCheckNote}</p>
             <BedrockEnvironmentCard
               aws={status.aws}
               region={status.bedrockRegion}
@@ -1073,7 +1115,11 @@ export function InferenceSettings(props: Props) {
         subtitle="Ollama on this machine — chat fallback and embeddings"
         badge={
           <ModuleBadge tone={ollamaChatCount > 0 ? "ok" : ollamaReady ? "warn" : "warn"}>
-            {ollamaReady
+            {providerErrors.ollama
+              ? "Couldn't list models"
+              : !hasList
+              ? noList ? "Couldn't check" : "Checking…"
+              : ollamaReady
               ? ollamaChatCount > 0
                 ? `${ollamaChatCount} chat${ollamaEmbedCount > 0 ? ` · ${ollamaEmbedCount} embed` : ""}`
                 : "No chat model"
@@ -1106,12 +1152,14 @@ export function InferenceSettings(props: Props) {
                 {ollamaKey?.label ?? "Ollama (local)"}
               </p>
               <p className="text-[0.6rem] text-foreground/40 mt-0.5 leading-snug">
-                {ollamaReady
+                {providerErrors.ollama ?? (!hasList
+                  ? noList ? "Couldn't load models." : "Loading models…"
+                  : ollamaReady
                   ? ollamaChatCount > 0
                     ? `${ollamaChatCount} chat model${ollamaChatCount === 1 ? "" : "s"} ready for conversations.`
                     : "Embedding model(s) only — pull a chat model (e.g. llama3.2) to use Ollama for chat."
                   : ollamaKey?.description ??
-                    "No credential — Ollama models run on this machine only."}
+                    "No credential — Ollama models run on this machine only.")}
               </p>
               {ollamaEmbedCount > 0 && (
                 <p className="text-[0.58rem] text-foreground/35 mt-1">
@@ -1120,15 +1168,15 @@ export function InferenceSettings(props: Props) {
                 </p>
               )}
             </div>
-            <StatusChip
+            {hasList && !providerErrors.ollama && <StatusChip
               status={ollamaChatCount > 0 ? "local" : ollamaReady ? "incomplete" : "incomplete"}
               catalog="ollama"
               vendorKind="ollama"
               count={ollamaChatCount}
-            />
+            />}
           </div>
 
-          {!ollamaReady && (
+          {hasList && !providerErrors.ollama && !ollamaReady && (
             <div className="rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2.5 space-y-2">
               <p className="text-[0.68rem] font-medium text-amber-300">
                 Get Ollama working
@@ -1235,7 +1283,7 @@ export function InferenceSettings(props: Props) {
         />
       </SettingsModule>
 
-      {note && <p className="order-4 text-[0.68rem] text-indigo-200/80 px-0.5">{note}</p>}
+      <p role="status" className={note ? "order-4 text-[0.68rem] text-indigo-200/80 px-0.5" : "sr-only"}>{note}</p>
 
       <div className="order-5">
       <VoiceSttSetupDialog
@@ -1243,7 +1291,7 @@ export function InferenceSettings(props: Props) {
         onClose={() => setVoiceSetupOpen(false)}
         onSaved={async () => {
           setVoiceSetupOpen(false);
-          await refresh({ providers: true, catalog: false });
+          await loadProviders();
           onProvidersChanged?.();
         }}
       />
@@ -1898,7 +1946,15 @@ function SupportedVendorsPanel({
   onRecheck,
   onOpenModels,
   onRemove,
+  keysUnavailable,
+  listState,
+  providerErrors,
+  recheckCounts,
 }: {
+  keysUnavailable: boolean;
+  listState: "loading" | "failed" | "ready";
+  providerErrors: Partial<Record<CatalogModel["provider"], string>>;
+  recheckCounts: Record<WiredVendorKind, number>;
   keys: KeyInventoryItem[];
   modelCounts: Record<WiredVendorKind, number>;
   inMenuCounts: Record<WiredVendorKind, number>;
@@ -1907,7 +1963,7 @@ function SupportedVendorsPanel({
   riskAck: boolean;
   canEdit: boolean;
   busy: boolean;
-  setupRun: { provider: WiredVendorKind; done: number; total: number } | null;
+  setupRun: { provider: SetupProvider; done: number; total: number } | null;
   keyHealth: Record<WiredVendorKind, KeyHealth | null>;
   onCheckAccess: (kind: WiredVendorKind) => void;
   onRecheck: (kind: WiredVendorKind) => void;
@@ -1940,8 +1996,26 @@ function SupportedVendorsPanel({
               : "Not configured";
         const health = configured && riskAck ? keyHealth[v.kind] : null;
         const needsAttention = keyNeedsAttention(health);
-        const status = needsAttention && health ? health.label : baseStatus;
-        const warn = needsAttention || /rejected|Unreachable|0 models|Consent/i.test(status);
+        const listError = riskAck ? providerErrors[v.kind] : undefined;
+        const unread = keysUnavailable && !configured;
+        const noModelsYet = configured && riskAck && listState !== "ready";
+        const status = unread
+          ? "Couldn't read keys"
+          : listError
+            ? "Couldn't list models"
+            : noModelsYet
+              ? listState === "failed" ? "Couldn't load models" : "Loading…"
+              : needsAttention && health ? health.label : baseStatus;
+        const nextStep = unread
+          ? "Saved keys couldn't be read just now."
+          : listError
+            ? listError
+            : noModelsYet
+              ? listState === "failed" ? "Couldn't load models. Press Retry above." : "Loading models…"
+              : riskAck && recheckCounts[v.kind] > 0
+                ? `${recheckCounts[v.kind]} model${recheckCounts[v.kind] === 1 ? " needs" : "s need"} a re-check because the key changed. Press Check access.`
+                : vendorNextStep(v, configured, models, inMenus, riskAck);
+        const warn = unread || Boolean(listError) || (noModelsYet && listState === "failed") || needsAttention || /rejected|Unreachable|0 models|Consent/i.test(status);
         const removable = Boolean(
           canEdit &&
           stored &&
@@ -1976,8 +2050,8 @@ function SupportedVendorsPanel({
                     </span>
                   )}
                 </div>
-                <p className="mt-1.5 text-sm text-foreground/70 leading-relaxed">
-                  {vendorNextStep(v, configured, models, inMenus, riskAck)}
+                <p role={listError ? "alert" : undefined} className="mt-1.5 text-sm text-foreground/70 leading-relaxed break-words">
+                  {nextStep}
                 </p>
                 {health && health.state !== "unchecked" && (
                   <p
@@ -2002,7 +2076,7 @@ function SupportedVendorsPanel({
                 "shrink-0 rounded-md border px-2 py-1 text-xs font-semibold",
                 warn
                   ? "border-amber-500/35 bg-amber-500/10 text-amber-100"
-                  : configured
+                  : configured && !noModelsYet
                     ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-100"
                     : "border-border bg-muted text-foreground/55",
               )}>
@@ -2061,7 +2135,7 @@ function SupportedVendorsPanel({
               {removable && stored && (
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || keysUnavailable}
                   aria-label={`Remove ${stored.label}`}
                   onClick={() => onRemove(stored)}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] px-3 py-2 text-sm font-semibold text-destructive hover:brightness-95 disabled:opacity-45 cursor-pointer"

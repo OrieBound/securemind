@@ -17,6 +17,17 @@ import { shouldSyncDocumentIngest } from "@/lib/runtime-env";
 
 type Params = { params: Promise<{ id: string }> };
 
+function isPolicyUnavailable(err: unknown): boolean {
+  return err instanceof Error && err.name === "SecurityPolicyUnavailableError";
+}
+
+function policyUnavailableResponse() {
+  return NextResponse.json(
+    { error: "The security settings could not be read just now, so nothing was changed. Try again in a moment." },
+    { status: 503 },
+  );
+}
+
 export async function POST(req: NextRequest, { params }: Params) {
   const { id } = await params;
   const { userId } = await getIdentity(req);
@@ -38,6 +49,14 @@ export async function POST(req: NextRequest, { params }: Params) {
       { error: describeProcessingError(NO_SOURCE_CODE), code: NO_SOURCE_CODE },
       { status: 422 },
     );
+  }
+
+  // Leave the document as it is if the scrub policy cannot be read.
+  try {
+    await scrubDocumentText("");
+  } catch (err) {
+    if (isPolicyUnavailable(err)) return policyUnavailableResponse();
+    throw err;
   }
 
   // processedAt marks when this run began, so a document that was already old is not
@@ -81,6 +100,14 @@ export async function POST(req: NextRequest, { params }: Params) {
       }
     }
   } catch (err) {
+    if (isPolicyUnavailable(err)) {
+      await updatePersistedDocument(userId, doc.id, {
+        status: doc.status,
+        processingError: doc.processingError,
+        processedAt: doc.processedAt ? new Date(doc.processedAt) : null,
+      });
+      return policyUnavailableResponse();
+    }
     const code = err instanceof ImageExtractError ? err.code : "EXTRACT_FAILED";
     const message = err instanceof Error ? err.message : "Reprocess failed";
     const imageScan = err instanceof ImageExtractError && originalExists(doc.storageKey)

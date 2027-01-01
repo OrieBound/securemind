@@ -247,7 +247,18 @@ export type HostedDriver = {
   put(pk: string, sk: string, item: Record<string, AttributeValue>): Promise<void>;
   /** Write only if no item has this key. Resolves false when one already exists. */
   putIfAbsent(pk: string, sk: string, item: Record<string, AttributeValue>): Promise<boolean>;
-  get(pk: string, sk: string): Promise<Record<string, AttributeValue> | null>;
+  /**
+   * Write only if the item's content is still `previousContent` (`null`: no item yet).
+   * Resolves false when someone else wrote first.
+   */
+  putIfUnchanged(
+    pk: string,
+    sk: string,
+    item: Record<string, AttributeValue>,
+    previousContent: string | null,
+  ): Promise<boolean>;
+  /** `consistent` asks for a strongly consistent read (sees every completed write). */
+  get(pk: string, sk: string, opts?: { consistent?: boolean }): Promise<Record<string, AttributeValue> | null>;
   queryPrefix(pk: string, skPrefix: string): Promise<Record<string, AttributeValue>[]>;
   delete(pk: string, sk: string): Promise<void>;
   batchDelete(keys: Array<{ pk: string; sk: string }>): Promise<void>;
@@ -365,7 +376,34 @@ export function createDynamoDriver(opts?: {
       });
     },
 
-    async get(pk, sk) {
+    async putIfUnchanged(pk, sk, item, previousContent) {
+      return withClient(client, async () => {
+        try {
+          await client.send(
+            new PutItemCommand({
+              TableName: tableName,
+              Item: { ...item, [ATTR.workspaceId]: { S: pk }, [ATTR.fragmentId]: { S: sk } },
+              ...(previousContent === null
+                ? {
+                    ConditionExpression: "attribute_not_exists(#pk)",
+                    ExpressionAttributeNames: { "#pk": ATTR.workspaceId },
+                  }
+                : {
+                    ConditionExpression: "#content = :previous",
+                    ExpressionAttributeNames: { "#content": ATTR.content },
+                    ExpressionAttributeValues: { ":previous": { S: previousContent } },
+                  }),
+            }),
+          );
+          return true;
+        } catch (err) {
+          if (err instanceof Error && err.name === "ConditionalCheckFailedException") return false;
+          throw err;
+        }
+      });
+    },
+
+    async get(pk, sk, opts) {
       return withClient(client, async () => {
         const out = await client.send(
           new GetItemCommand({
@@ -374,6 +412,7 @@ export function createDynamoDriver(opts?: {
               [ATTR.workspaceId]: { S: pk },
               [ATTR.fragmentId]: { S: sk },
             },
+            ConsistentRead: opts?.consistent,
           }),
         );
         return out.Item ?? null;
@@ -459,6 +498,14 @@ export function createMemoryDriver(): HostedDriver {
     },
     async putIfAbsent(pk, sk, item) {
       if (rows.has(key(pk, sk))) return false;
+      rows.set(key(pk, sk), { ...item, [ATTR.workspaceId]: { S: pk }, [ATTR.fragmentId]: { S: sk } });
+      return true;
+    },
+    async putIfUnchanged(pk, sk, item, previousContent) {
+      const current = rows.get(key(pk, sk));
+      if (previousContent === null ? current !== undefined : current?.[ATTR.content]?.S !== previousContent) {
+        return false;
+      }
       rows.set(key(pk, sk), { ...item, [ATTR.workspaceId]: { S: pk }, [ATTR.fragmentId]: { S: sk } });
       return true;
     },

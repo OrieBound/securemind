@@ -299,7 +299,7 @@ export function ModelInventory({
       {view === "add" && (
         <div id="models-panel-add" role="tabpanel" aria-labelledby="models-tab-add" className="space-y-3">
           <p className="text-[0.8rem] text-foreground/60 leading-relaxed">
-            These were found with your keys but have not answered a test yet. Press <span className="text-foreground/80">Enable</span> on a model: it gets one tiny test message, and if it answers it moves to In chat.
+            These were found with your keys but are not in chat yet, or need a re-check. Press <span className="text-foreground/80">Enable</span> on a model: it gets one tiny test message, and if it answers it moves to In chat.
           </p>
           {recommendedBedrock?.available && onEnableRecommendedBedrock && (
             <div className="rounded-xl border border-indigo-400/35 bg-indigo-500/[0.08] px-4 py-3.5">

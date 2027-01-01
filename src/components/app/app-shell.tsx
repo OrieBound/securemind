@@ -2733,6 +2733,8 @@ function AppShellView({ analyticsView }: AppShellProps = {}) {
   const [piiSensitivity, setPiiSensitivityState] = useState<PiiSensitivityTier>(DEFAULT_SENSITIVITY);
   const [safeTerms, setSafeTerms]             = useState<SafeTerm[]>(DEFAULT_SAFE_TERMS);
   const [canEditSecurity, setCanEditSecurity] = useState(false);
+  /** Nothing may be saved until the stored policy has loaded: what is on screen is only a cache. */
+  const [securityLoad, setSecurityLoad] = useState<"loading" | "failed" | "ready">("loading");
   const [securityPending, setSecurityPending] = useState<null | {
     piiSensitivity: PiiSensitivityTier;
     note: string | null;
@@ -2840,7 +2842,7 @@ function AppShellView({ analyticsView }: AppShellProps = {}) {
   }, [isAnalytics]);
 
   // Live vendor lists load when the user opens a picker — not on every page load.
-  const { catalog, byId: catalogById, ensureLoaded, loaded: catalogLoaded, refresh: refreshCatalog, loading: catalogLoading } = useModelCatalog();
+  const { catalog, byId: catalogById, ensureLoaded, loaded: catalogLoaded, refresh: refreshCatalog, loading: catalogLoading, failed: catalogFailed, hasList: catalogHasList } = useModelCatalog();
   const chatCatalogModels = useMemo(() => buildChatPickerModels(catalog), [catalog]);
   const assignmentModels = useMemo(() => buildAssignmentPickerModels(catalog), [catalog]);
   const pickerById = useCallback(
@@ -2897,7 +2899,7 @@ function AppShellView({ analyticsView }: AppShellProps = {}) {
 
   const canRunAssignedModel = useCallback((modelId: string) => {
     const provider = guessProvider(modelId);
-    if (!catalogLoaded) return provider !== "groq";
+    if (!catalogHasList) return provider !== "groq";
     const hit = pickerById(modelId);
     if (hit?.provider === "groq") return hit.modality !== "other";
     if (hit) return !isReferenceOnlyModel(hit) && isChatSelectableModel(hit);
@@ -2911,7 +2913,7 @@ function AppShellView({ analyticsView }: AppShellProps = {}) {
   }, [
     anthropicCatalogReady,
     bedrockCatalogReady,
-    catalogLoaded,
+    catalogHasList,
     googleCatalogReady,
     ollamaCatalogReady,
     openaiCatalogReady,
@@ -3178,6 +3180,38 @@ function AppShellView({ analyticsView }: AppShellProps = {}) {
 
   useEffect(() => { viewWorkspaceIdRef.current = viewWorkspaceId; }, [viewWorkspaceId]);
 
+  const loadSecurityPolicy = useCallback(async () => {
+    try {
+      const res = await fetch("/api/settings/security");
+      if (!res.ok) { setSecurityLoad("failed"); return; }
+      const data = await res.json() as {
+        piiSensitivity?: PiiSensitivityTier;
+        safeTerms?: SafeTerm[];
+        canEdit?: boolean;
+        pending?: null | {
+          piiSensitivity: PiiSensitivityTier;
+          note: string | null;
+          stricterThanActive: boolean;
+        };
+      };
+      if (data.piiSensitivity) {
+        const parsed = parsePiiSensitivityTier(data.piiSensitivity) ?? data.piiSensitivity;
+        setPiiSensitivityState(parsed);
+        try { localStorage.setItem(PII_SENSITIVITY_KEY, parsed); } catch { /* quota */ }
+      }
+      if (Array.isArray(data.safeTerms)) {
+        const terms = omitRetiredDefaultSafeTerms(
+          data.safeTerms.length ? data.safeTerms : DEFAULT_SAFE_TERMS,
+        );
+        setSafeTerms(terms);
+        persistSafeTerms(terms);
+      }
+      setCanEditSecurity(Boolean(data.canEdit));
+      setSecurityPending(data.pending ?? null);
+      setSecurityLoad("ready");
+    } catch { setSecurityLoad("failed"); }
+  }, []);
+
   // Load persisted routing + PII history; hydrate security policy from server
   useEffect(() => {
     // Must run before the archive is read so no legacy raw value reaches state.
@@ -3213,37 +3247,8 @@ function AppShellView({ analyticsView }: AppShellProps = {}) {
       }
     } catch { /* ignore malformed storage */ }
 
-    void (async () => {
-      try {
-        const res = await fetch("/api/settings/security");
-        if (!res.ok) return;
-        const data = await res.json() as {
-          piiSensitivity?: PiiSensitivityTier;
-          safeTerms?: SafeTerm[];
-          canEdit?: boolean;
-          pending?: null | {
-            piiSensitivity: PiiSensitivityTier;
-            note: string | null;
-            stricterThanActive: boolean;
-          };
-        };
-        if (data.piiSensitivity) {
-          const parsed = parsePiiSensitivityTier(data.piiSensitivity) ?? data.piiSensitivity;
-          setPiiSensitivityState(parsed);
-          try { localStorage.setItem(PII_SENSITIVITY_KEY, parsed); } catch { /* quota */ }
-        }
-        if (Array.isArray(data.safeTerms)) {
-          const terms = omitRetiredDefaultSafeTerms(
-            data.safeTerms.length ? data.safeTerms : DEFAULT_SAFE_TERMS,
-          );
-          setSafeTerms(terms);
-          persistSafeTerms(terms);
-        }
-        setCanEditSecurity(Boolean(data.canEdit));
-        setSecurityPending(data.pending ?? null);
-      } catch { /* offline / first boot */ }
-    })();
-  }, [defaultSettingsSection]);
+    void loadSecurityPolicy();
+  }, [defaultSettingsSection, loadSecurityPolicy]);
 
   // Drop routing stats for deleted companions so All stays equal to the sum of individuals
   useEffect(() => {
@@ -4070,6 +4075,7 @@ function AppShellView({ analyticsView }: AppShellProps = {}) {
 
   const setPiiSensitivity = useCallback(async (tier: PiiSensitivityTier) => {
     setSecurityNotice(null);
+    if (securityLoad !== "ready") return;
     if (!canEditSecurity) {
       setSecurityNotice("Only an Admin can apply sensitivity. Use Propose instead.");
       return;
@@ -4110,7 +4116,7 @@ function AppShellView({ analyticsView }: AppShellProps = {}) {
     setSecurityNotice(
       `Sensitivity set to ${tier}. Applies to new chat and Knowledge only — history was not re-scanned.`,
     );
-  }, [canEditSecurity, piiSensitivity, safeTerms]);
+  }, [securityLoad, canEditSecurity, piiSensitivity, safeTerms]);
 
   const proposeSecurity = useCallback(async (tier: PiiSensitivityTier) => {
     setSecurityNotice(null);
@@ -4154,6 +4160,7 @@ function AppShellView({ analyticsView }: AppShellProps = {}) {
   const addSafeTerm = useCallback((kind: SafeTermKind, value: string, label?: string) => {
     const check = validateSafeTerm(value, kind);
     if (!check.ok) return check;
+    if (securityLoad !== "ready") return { ok: false as const, reason: "Couldn't load the security policy." };
     if (!canEditSecurity) return { ok: false as const, reason: "Only an Admin can edit safe terms." };
     setSafeTerms(prev => {
       const next = [...prev, { id: crypto.randomUUID(), kind, value: value.trim(), label }];
@@ -4168,10 +4175,10 @@ function AppShellView({ analyticsView }: AppShellProps = {}) {
       return next;
     });
     return { ok: true } as const;
-  }, [canEditSecurity, piiSensitivity]);
+  }, [securityLoad, canEditSecurity, piiSensitivity]);
 
   const removeSafeTerm = useCallback((termId: string) => {
-    if (!canEditSecurity) return;
+    if (securityLoad !== "ready" || !canEditSecurity) return;
     setSafeTerms(prev => {
       const next = prev.filter(t => t.id !== termId);
       persistSafeTerms(next);
@@ -4182,7 +4189,7 @@ function AppShellView({ analyticsView }: AppShellProps = {}) {
       });
       return next;
     });
-  }, [canEditSecurity, piiSensitivity]);
+  }, [securityLoad, canEditSecurity, piiSensitivity]);
 
   const deliverMessage = useCallback(async ({
     raw,
@@ -4759,7 +4766,10 @@ _Preparing the file…_`);
       }))
     );
 
-    const scrub = scrubPII(raw, { sensitivity: piiSensitivity, safeTerms });
+    // Until the Admin's policy has loaded, check at the strictest level with no saved exemptions.
+    const scrub = scrubPII(raw, securityLoad === "ready"
+      ? { sensitivity: piiSensitivity, safeTerms }
+      : { sensitivity: "high", safeTerms: DEFAULT_SAFE_TERMS });
 
     // Anything detected goes to review first. The composer keeps the raw text so
     // cancelling leaves the user exactly where they were.
@@ -4807,7 +4817,7 @@ _Preparing the file…_`);
     }
   }, [
     sessionLoading, voiceState, cancelVoice,
-    piiSensitivity, safeTerms, deliverMessage, enqueuePayload, replaceAttachments, runtimeStatus,
+    piiSensitivity, securityLoad, safeTerms, deliverMessage, enqueuePayload, replaceAttachments, runtimeStatus,
   ]);
 
   /** User accepted the redacted form. Only the sanitized text is delivered. */
@@ -5674,7 +5684,13 @@ _Preparing the file…_`);
     bedrockCatalogReady,
     localFallbackModel,
     catalogPending: !catalogLoaded,
-    onNeedCatalog: () => { void ensureLoaded(); },
+    catalogFailed,
+    catalogHasList,
+    catalogLoading,
+    onRetryCatalog: () => { void refreshCatalog(); },
+    providerErrors: catalog.providerErrors,
+    modelFor: pickerById,
+    onNeedCatalog: ensureLoaded,
   };
 
   const localSavingsStats = useMemo(() => {
@@ -7120,7 +7136,7 @@ _Preparing the file…_`);
                 onOpenSafeTerms={() => returnToSettingsSection("workspace")}
                 currentPolicyTier={piiSensitivity}
                 onSelectPolicyTier={
-                  canEditSecurity || !authSession
+                  securityLoad === "ready" && (canEditSecurity || !authSession)
                     ? (tier) => { void setPiiSensitivity(tier); }
                     : undefined
                 }
@@ -8031,6 +8047,8 @@ _Preparing the file…_`);
                 onPiiSensitivityChange={(tier) => { void setPiiSensitivity(tier); }}
                 canEditSecurity={canEditSecurity || !authSession}
                 securityPending={securityPending}
+                securityLoadFailed={securityLoad === "failed"}
+                onRetrySecurity={() => { void loadSecurityPolicy(); }}
                 onProposeSecurity={(tier) => { void proposeSecurity(tier); }}
                 onAcceptPendingSecurity={() => { void acceptPendingSecurity(); }}
                 onDismissPendingSecurity={() => { void dismissPendingSecurity(); }}

@@ -73,13 +73,21 @@ export function setTaskModel(
   choice: { provider: ModelProvider; model: string } | null,
   userId: string,
 ): Promise<TaskModelMap> {
-  const operation = writeQueue.then(async () => {
-    const map = await getTaskModels();
+  const apply = (map: TaskModelMap) => {
     if (choice) map[purpose] = { ...choice, setAt: new Date().toISOString(), setByUserId: userId };
     else delete map[purpose];
+    return map;
+  };
+  const operation = writeQueue.then(async () => {
+    let map: TaskModelMap = {};
     if (isHostedRuntime()) {
-      await hostedInstanceConfig().merge({ taskModels: map, updatedByUserId: userId });
+      // Built from the row being saved, so another server's change is not undone.
+      await hostedInstanceConfig().merge(current => {
+        map = apply(clean(current.taskModels));
+        return { taskModels: map, updatedByUserId: userId };
+      });
     } else {
+      map = apply(await getTaskModels());
       const file = filePath();
       mkdirSync(dirname(file), { recursive: true });
       const temporary = `${file}.${randomUUID()}.tmp`;

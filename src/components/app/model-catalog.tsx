@@ -35,6 +35,8 @@ export type ModelCatalog = {
   google: CatalogModel[];
   xai: CatalogModel[];
   errors: string[];
+  /** Vendors whose list could not be loaded, with the server's wording. */
+  providerErrors?: Partial<Record<CatalogModel["provider"], string>>;
 };
 
 const EMPTY: ModelCatalog = {
@@ -52,7 +54,14 @@ type CatalogState = {
   catalog: ModelCatalog;
   all: CatalogModel[];
   loading: boolean;
-  refresh: () => Promise<void>;
+  /** The latest request failed. `catalog` still holds the last good list, if there was one. */
+  failed: boolean;
+  /** True once any request has answered with a list. */
+  hasList: boolean;
+  /** Ask the server for a fresh list. Null when it could not be loaded. */
+  refresh: () => Promise<ModelCatalog | null>;
+  /** Load again without forcing the server past its cache. Joins a request already running. */
+  reload: () => Promise<ModelCatalog | null>;
   /** Fetch once when a picker actually opens — not on every page load. */
   ensureLoaded: () => Promise<void>;
   /** True after the first catalog response, including a failed list. */
@@ -68,54 +77,126 @@ export function ModelCatalogProvider({ children }: { children: React.ReactNode }
   return <CatalogContext.Provider value={value}>{children}</CatalogContext.Provider>;
 }
 
-function useLoadCatalog(enabled = true): CatalogState {
-  const [catalog, setCatalog] = useState<ModelCatalog>(EMPTY);
-  const [loading, setLoading] = useState(false);
-  const [loaded, setLoaded] = useState(false);
-  const loadedRef = useRef(false);
-  const requestIdRef = useRef(0);
+export type CatalogSnapshot = {
+  catalog: ModelCatalog;
+  loading: boolean;
+  loaded: boolean;
+  hasList: boolean;
+  failed: boolean;
+};
 
-  const load = useCallback(async (fresh: boolean) => {
-    if (!enabled) return;
-    const requestId = ++requestIdRef.current;
-    setLoading(true);
-    try {
-      const res = await fetch(
-        fresh ? "/api/models/catalog?fresh=1" : "/api/models/catalog",
-        { credentials: "same-origin" },
-      );
-      const data = res.ok ? (await res.json()) as ModelCatalog : null;
-      if (requestId !== requestIdRef.current) return;
-      if (data) setCatalog(data);
-      else setCatalog({ ...EMPTY, errors: ["Could not load model availability. Refresh to retry."] });
-      loadedRef.current = true;
-      setLoaded(true);
-    } catch {
-      if (requestId !== requestIdRef.current) return;
-      setCatalog({ ...EMPTY, errors: ["Could not load model availability. Refresh to retry."] });
-      loadedRef.current = true;
-      setLoaded(true);
-    } finally {
-      if (requestId === requestIdRef.current) setLoading(false);
-    }
-  }, [enabled]);
+const INITIAL_SNAPSHOT: CatalogSnapshot = { catalog: EMPTY, loading: false, loaded: false, hasList: false, failed: false };
+
+/**
+ * Request rules for the model list, kept apart from React so they can be tested.
+ * Ordinary loads share the request already running. Only a refresh starts a newer one, and the
+ * newest answer wins. A failure never replaces a good list.
+ */
+export function createCatalogLoader(
+  fetchList: (fresh: boolean) => Promise<ModelCatalog | null>,
+  onChange: (next: CatalogSnapshot) => void,
+) {
+  let snapshot = INITIAL_SNAPSHOT;
+  let latest: Promise<ModelCatalog | null> = Promise.resolve(null);
+  let sequence = 0;
+
+  const emit = (patch: Partial<CatalogSnapshot>) => {
+    snapshot = { ...snapshot, ...patch };
+    onChange(snapshot);
+  };
+
+  const start = (fresh: boolean) => {
+    const id = ++sequence;
+    emit({ loading: true });
+    latest = (async () => {
+      let data: ModelCatalog | null = null;
+      try {
+        data = await fetchList(fresh);
+      } catch {
+        data = null;
+      }
+      // A newer request took over: answer with its result instead.
+      if (id !== sequence) return latest;
+      emit(data
+        ? { catalog: data, hasList: true, failed: false, loaded: true, loading: false }
+        : { failed: true, loaded: true, loading: false });
+      return data;
+    })();
+    return latest;
+  };
+
+  return {
+    refresh: () => start(true),
+    reload: () => (snapshot.loading ? latest : start(false)),
+    ensureLoaded: () => {
+      if (snapshot.loading) return latest;
+      if (snapshot.hasList && !snapshot.failed) return Promise.resolve(snapshot.catalog);
+      return start(false);
+    },
+  };
+}
+
+async function fetchCatalog(fresh: boolean): Promise<ModelCatalog | null> {
+  const res = await fetch(
+    fresh ? "/api/models/catalog?fresh=1" : "/api/models/catalog",
+    { credentials: "same-origin" },
+  );
+  return res.ok ? ((await res.json()) as ModelCatalog) : null;
+}
+
+function useLoadCatalog(enabled = true): CatalogState {
+  const [snapshot, setSnapshot] = useState(INITIAL_SNAPSHOT);
+  const [loader] = useState(() => createCatalogLoader(fetchCatalog, setSnapshot));
+  const { catalog, loading, loaded, hasList, failed } = snapshot;
 
   /** Manual reload — called from event handlers, never from an effect on mount. */
-  const refresh = useCallback(async () => {
-    loadedRef.current = false;
-    await load(true);
-  }, [load]);
-
+  const refresh = useCallback(() => (enabled ? loader.refresh() : Promise.resolve(null)), [enabled, loader]);
+  const reload = useCallback(() => (enabled ? loader.reload() : Promise.resolve(null)), [enabled, loader]);
   const ensureLoaded = useCallback(async () => {
-    if (!enabled || loadedRef.current) return;
-    await load(false);
-  }, [enabled, load]);
+    if (enabled) await loader.ensureLoaded();
+  }, [enabled, loader]);
 
   const all = useMemo(() => flattenLiveCatalog(catalog), [catalog]);
 
   const byId = useCallback((id: string) => all.find(m => m.id === id) ?? null, [all]);
 
-  return { catalog, all, loading, refresh, ensureLoaded, loaded, byId };
+  return { catalog, all, loading, failed, hasList, refresh, reload, ensureLoaded, loaded, byId };
+}
+
+/** A failed list request, said plainly, with a way to try again. */
+export function CatalogLoadNotice({
+  failed,
+  hasList,
+  loading,
+  onRetry,
+  className,
+}: {
+  failed: boolean;
+  hasList: boolean;
+  loading?: boolean;
+  onRetry: () => void;
+  className?: string;
+}) {
+  if (!failed) return null;
+  return (
+    <div
+      role="alert"
+      className={cn(
+        "flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[0.72rem] text-amber-100",
+        className,
+      )}
+    >
+      <span>{hasList ? "Couldn't update the model list. Showing the last one." : "Couldn't load models."}</span>
+      <button
+        type="button"
+        disabled={loading}
+        onClick={onRetry}
+        className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-semibold hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
+      >
+        {loading ? "Retrying…" : "Retry"}
+      </button>
+    </div>
+  );
 }
 
 /** Catalog from context when available, otherwise a local fetch. */
@@ -146,12 +227,13 @@ export function menuStatusLabel(m: CatalogModel): string {
     return `Not working here${code}`;
   }
   if (m.verification === "verified" || m.verification === "installed") return "In chat";
+  if (m.needsRecheck) return "Needs a re-check";
   return "Not in chat yet · press Enable";
 }
 
 /** A model already in chat can be rechecked. One that is not is enabled by the same check. */
 export function catalogProbeLabel(m: CatalogModel): "Enable" | "Test" {
-  if (m.hidden || m.verification === "verified" || m.verification === "installed") return "Test";
+  if (m.hidden || m.needsRecheck || m.verification === "verified" || m.verification === "installed") return "Test";
   if (isChatSelectableModel(m)) return "Test";
   return "Enable";
 }
@@ -499,6 +581,11 @@ export function ModelPickerList({
                     {browse && m.access === "needs_enablement" && (
                       <span className="inline-flex items-center shrink-0 rounded-md border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[0.5rem] font-semibold uppercase tracking-wider text-amber-100/90">
                         Needs enablement
+                      </span>
+                    )}
+                    {m.needsRecheck && m.verification !== "verified" && (
+                      <span className="inline-flex items-center shrink-0 rounded-md border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 text-[0.5rem] font-semibold uppercase tracking-wider text-amber-100/90">
+                        Needs a re-check
                       </span>
                     )}
                     {selected && (

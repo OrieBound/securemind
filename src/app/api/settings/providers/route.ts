@@ -156,7 +156,9 @@ export async function PUT(req: NextRequest) {
         patchErr && typeof patchErr === "object" && "status" in patchErr
           ? Number((patchErr as { status: number }).status)
           : 0;
-      if (status >= 400 && status < 500) {
+      // 503: saved keys could not be read, so nothing was changed. The message is meant for the user.
+      const known = patchErr instanceof Error && patchErr.name === "ProviderConfigError";
+      if (known || (status >= 400 && status < 500)) {
         return Response.json(
           { error: patchErr instanceof Error ? patchErr.message : "Invalid request" },
           { status },

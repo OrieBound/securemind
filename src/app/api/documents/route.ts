@@ -54,6 +54,30 @@ function publicDoc(doc: { content: string; storageKey?: string | null } & Record
   };
 }
 
+function isPolicyUnavailable(err: unknown): boolean {
+  return err instanceof Error && err.name === "SecurityPolicyUnavailableError";
+}
+
+function policyUnavailableResponse() {
+  return NextResponse.json(
+    { error: "The security settings could not be read just now, so the file was not added. Try again in a moment." },
+    { status: 503 },
+  );
+}
+
+/** The policy stopped being readable part-way: store no text and say to try again. */
+async function abandonUpload(userId: string, documentId: string, storageKey: string | null) {
+  await updatePersistedDocument(userId, documentId, {
+    status: "failed",
+    content: "",
+    chunkCount: 0,
+    processingError: "SETTINGS_UNREADABLE",
+    processedAt: new Date(),
+    storageKey,
+  });
+  return policyUnavailableResponse();
+}
+
 export async function GET(req: NextRequest) {
   try {
     const { userId } = await getIdentity(req);
@@ -126,6 +150,14 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // Refuse before anything is stored if the scrub policy cannot be read.
+  try {
+    await scrubDocumentText("");
+  } catch (err) {
+    if (isPolicyUnavailable(err)) return policyUnavailableResponse();
+    throw err;
+  }
+
   const buffer = Buffer.from(await file.arrayBuffer());
 
   const doc = await createProcessingDocument({
@@ -194,6 +226,7 @@ export async function POST(req: NextRequest) {
       }
     }
   } catch (err) {
+    if (isPolicyUnavailable(err)) return abandonUpload(userId, doc.id, storageKey);
     if (err instanceof ImageExtractError) {
       errorCode = err.code;
       errorMessage = err.message;
@@ -238,7 +271,13 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const scrubbed = await scrubDocumentText(extractedText);
+  let scrubbed: Awaited<ReturnType<typeof scrubDocumentText>>;
+  try {
+    scrubbed = await scrubDocumentText(extractedText);
+  } catch (err) {
+    if (isPolicyUnavailable(err)) return abandonUpload(userId, doc.id, storageKey);
+    throw err;
+  }
   if (!scrubbed.content && drafts.length === 0) {
     const failed = await updatePersistedDocument(userId, doc.id, {
       status: "failed",

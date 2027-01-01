@@ -195,12 +195,25 @@ async function groupsForUsername(username: string): Promise<string[]> {
   return (out.Groups ?? []).map(g => g.GroupName).filter((g): g is string => Boolean(g));
 }
 
+/**
+ * Null only when there really is no owner. A failed read throws: treating it as "no owner" would
+ * let bootstrap save a different one, and would drop the Super Admin protection.
+ */
 async function getOwnerUserId(): Promise<string | null> {
   try {
     const row = await getInstanceConfig();
-    return row?.ownerUserId ?? null;
-  } catch {
-    return null;
+    if (row?.settingsUnavailable) throw new Error("settings row unread");
+    if (row) return row.ownerUserId ?? null;
+    if (isHostedRuntime()) return null;
+    // Locally, null can also mean the query failed. Ask again and let a failure through.
+    const stored = await db.instanceConfig.findUnique({
+      where: { id: "singleton" },
+      select: { ownerUserId: true },
+    });
+    return stored?.ownerUserId ?? null;
+  } catch (err) {
+    console.warn("[cognito-admin] owner unavailable:", err instanceof Error ? err.name : "unknown error");
+    throw new CognitoAdminError("The account settings could not be read just now. Try again in a moment.", 503);
   }
 }
 

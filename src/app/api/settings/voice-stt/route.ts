@@ -74,6 +74,13 @@ export async function PUT(req: NextRequest) {
     const groqReady = groqReadyForStt(flags) || Boolean(groqApiKey);
     const awsReady = enableBillableAws || flags.allowRealAws || (await instanceCanUseBedrock());
 
+    // Do not tell someone to add a key they may already have saved.
+    if (flags.keysUnavailable && choice === "groq" && !groqReady) {
+      return Response.json(
+        { error: "Your saved keys could not be read just now, so nothing was changed. Try again in a moment." },
+        { status: 503 },
+      );
+    }
     if (choice === "groq" && !groqReady) {
       return Response.json(
         {

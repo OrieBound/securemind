@@ -7,10 +7,11 @@
  */
 
 import { themeForRuntime } from "@/lib/provider-theme";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
+  CatalogLoadNotice,
   ModelPickerList,
   ProviderBadge,
   isAssignablePickerModel,
@@ -18,7 +19,7 @@ import {
   type ModelProviderId,
   type ProviderFilter,
 } from "@/components/app/model-catalog";
-import { DEFAULT_TIER_MODELS } from "@/lib/models/tier-assignment";
+import { DEFAULT_TIER_MODELS, savedChoiceNote, savedModelProblem } from "@/lib/models/tier-assignment";
 import { TIER_DEFINITIONS } from "@/lib/models/tier-definitions";
 import { isChatUsableModelId } from "@/lib/models/catalog-shared";
 import type { ModelSelectionStatus } from "@/lib/models/model-availability";
@@ -63,6 +64,15 @@ export type ComplexityTiersEditorProps = {
   localFallbackModel: string | null;
   /** True until the first model list answers (sign-in, page load). Readiness is unknown, not missing. */
   catalogPending?: boolean;
+  /** The latest model list request failed. */
+  catalogFailed?: boolean;
+  /** A list has loaded at least once. */
+  catalogHasList?: boolean;
+  catalogLoading?: boolean;
+  onRetryCatalog?: () => void;
+  providerErrors?: Partial<Record<ModelProviderId, string>>;
+  /** Listed model for an id, used to say why a saved choice cannot be used. */
+  modelFor?: (id: string) => CatalogModel | null;
   onNeedCatalog?: () => void;
   onOpenSettings?: () => void;
   beforeList?: ReactNode;
@@ -98,6 +108,12 @@ export function ComplexityTiersEditor({
   bedrockCatalogReady,
   localFallbackModel,
   catalogPending = false,
+  catalogFailed = false,
+  catalogHasList = true,
+  catalogLoading = false,
+  onRetryCatalog,
+  providerErrors,
+  modelFor,
   onNeedCatalog,
   onOpenSettings,
   beforeList,
@@ -111,6 +127,22 @@ export function ComplexityTiersEditor({
     lastRoute?.mode && TIERS.includes(lastRoute.mode as Tier) ? lastRoute.mode : "Standard";
   const [openPicker, setOpenPicker] = useState<string | null>(isPage ? initialPageTier : null);
   const [fixedPickerOpen, setFixedPickerOpen] = useState(false);
+  const [confirmingLocal, setConfirmingLocal] = useState(false);
+  const localButtonRef = useRef<HTMLButtonElement>(null);
+  const modeButtonRef = useRef<HTMLButtonElement>(null);
+  /** Where focus goes once the confirm step closes and its buttons are gone. */
+  const returnFocusTo = useRef<"local" | "mode" | null>(null);
+  useEffect(() => {
+    if (confirmingLocal || !returnFocusTo.current) return;
+    // The trigger can be gone after replacing, so the mode button is the fallback.
+    const target = returnFocusTo.current === "local" ? localButtonRef.current : null;
+    (target ?? modeButtonRef.current)?.focus();
+    returnFocusTo.current = null;
+  }, [confirmingLocal]);
+  function closeConfirm(next: "local" | "mode") {
+    returnFocusTo.current = next;
+    setConfirmingLocal(false);
+  }
   const picking = modelSelectionMode === "auto" && Boolean(openPicker) && !isPage;
 
   useEffect(() => {
@@ -134,6 +166,37 @@ export function ComplexityTiersEditor({
   }, [openPicker, fixedPickerOpen, isPage]);
 
 
+  /** The list never loaded, so nothing is known about any model. */
+  const noList = catalogFailed && !catalogHasList;
+  const emptyPickerLabel = noList ? "Couldn't load models." : "No models in menus yet. Test one in Settings → Models.";
+
+  function problemWith(id: string) {
+    const provider = providerFor(id);
+    const model = modelFor?.(id);
+    return savedModelProblem(model, !noList && (Boolean(model) || !(provider && providerErrors?.[provider])));
+  }
+
+  /** Set when a saved tier choice is not the model that would run. */
+  function tierNote(tier: string): string | null {
+    const saved = modeModelOverrides[tier];
+    if (catalogPending || !saved || !isChatUsableModelId(saved)) return null;
+    const using = displayModelFor(tier);
+    if (using === saved) return null;
+    return savedChoiceNote(labelFor(saved), problemWith(saved), using ? labelFor(using) : null);
+  }
+
+  /** Badge wording when the row's model is not ready. */
+  function rowStatus(id: string): ModelSelectionStatus {
+    const status = tierStatus(id);
+    if (status.ready) return status;
+    if (noList) return { ...status, label: "Couldn't check" };
+    return modelFor?.(id)?.needsRecheck ? { ...status, label: "Needs a re-check" } : status;
+  }
+
+  const fixedNote = !catalogPending && !tierStatus(fixedModelId).ready
+    ? savedChoiceNote(labelFor(fixedModelId), problemWith(fixedModelId))
+    : null;
+
   function assign(tier: string, id: string) {
     if (!isChatUsableModelId(id)) return;
     const def = DEFAULT_TIER_MODELS[tier as Tier];
@@ -153,6 +216,7 @@ export function ComplexityTiersEditor({
         isPage && "max-w-md mb-3",
       )}>
         <button
+          ref={modeButtonRef}
           type="button"
           onClick={() => {
             onModelSelectionModeChange("auto");
@@ -199,6 +263,16 @@ export function ComplexityTiersEditor({
         </p>
       )}
 
+      {variant === "rail" && onRetryCatalog && (
+        <CatalogLoadNotice
+          failed={catalogFailed}
+          hasList={catalogHasList}
+          loading={catalogLoading}
+          onRetry={onRetryCatalog}
+          className="mb-2"
+        />
+      )}
+
       {modelSelectionMode === "auto" && catalogPending && (
         <p
           role="status"
@@ -208,7 +282,7 @@ export function ComplexityTiersEditor({
           Connecting to your models…
         </p>
       )}
-      {modelSelectionMode === "auto" && !catalogPending && !groqCatalogReady && !localFallbackModel && !chatCatalogModels.length && !bedrockCatalogReady && (
+      {modelSelectionMode === "auto" && !catalogPending && !noList && !groqCatalogReady && !localFallbackModel && !chatCatalogModels.length && !bedrockCatalogReady && (
         <p className="text-[0.65rem] leading-relaxed text-amber-300/85 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-2 mb-2">
           <span className="font-semibold text-amber-200">No cloud or local chat model.</span>{" "}
           {isPage
@@ -250,19 +324,48 @@ export function ComplexityTiersEditor({
         </p>
       )}
 
-      {localFallbackModel && chatCatalogModels.some(m => m.provider === "ollama" && m.id === localFallbackModel) && (
+      {!catalogPending && !noList && localFallbackModel && chatCatalogModels.some(m => m.provider === "ollama" && m.id === localFallbackModel) && (
         modelSelectionMode === "fixed" ? !tierStatus(fixedModelId).ready
           : Object.values(modeModelOverrides).some(id => !tierStatus(id).ready)
       ) && (
         <div className="mb-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-2 text-[0.65rem] leading-relaxed text-amber-200/85">
           Some saved model selections are unavailable on this installation. Select an available model, or use the installed local model for all tiers.
-          <button type="button" className="mt-2 block font-medium text-indigo-300 underline cursor-pointer"
-            onClick={() => {
-              TIERS.forEach(tier => onAssignTier(tier, localFallbackModel));
-              onModelSelectionModeChange("auto");
-            }}>
-            Use local model for all tiers
-          </button>
+          {!confirmingLocal ? (
+            <button ref={localButtonRef} type="button" className="mt-2 block font-medium text-indigo-300 underline cursor-pointer"
+              onClick={() => setConfirmingLocal(true)}>
+              Use local model for all tiers
+            </button>
+          ) : (
+            <div
+              role="group"
+              aria-label="Confirm replacing tier choices"
+              className="mt-2 space-y-2"
+              onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); closeConfirm("local"); } }}
+            >
+              <p role="alert">Replace all five tier choices with {labelFor(localFallbackModel)}? Your saved choices will be lost.</p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 font-semibold text-amber-100 hover:bg-amber-500/25 cursor-pointer"
+                  onClick={() => {
+                    TIERS.forEach(tier => onAssignTier(tier, localFallbackModel));
+                    onModelSelectionModeChange("auto");
+                    closeConfirm("mode");
+                  }}
+                >
+                  Replace all five
+                </button>
+                <button
+                  type="button"
+                  autoFocus
+                  className="rounded-md border border-border bg-elevated px-2.5 py-1 font-medium text-foreground/80 cursor-pointer"
+                  onClick={() => closeConfirm("local")}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -272,7 +375,7 @@ export function ComplexityTiersEditor({
         <div className={cn("space-y-2 mb-1", isPage && "space-y-3")}>
           <div className="rounded-xl border border-indigo-400/35 bg-indigo-500/12 px-3 py-2.5">
             <p className="text-[0.55rem] font-semibold uppercase tracking-[0.14em] text-indigo-300/75">
-              In use for every message
+              {fixedNote ? "Saved choice" : "In use for every message"}
             </p>
             <div className="mt-1.5 flex items-center gap-1.5 min-w-0">
               {providerFor(fixedModelId) && (
@@ -285,9 +388,13 @@ export function ComplexityTiersEditor({
             <code className="mt-1 block font-mono text-[0.58rem] text-indigo-200/45 truncate">
               {fixedModelId}
             </code>
-            <p className="mt-2 text-[0.62rem] text-indigo-200/55 leading-relaxed">
-              Every message uses this model.
-            </p>
+            {fixedNote ? (
+              <p role="status" className="mt-2 text-[0.65rem] text-amber-200 leading-relaxed break-words">{fixedNote}</p>
+            ) : (
+              <p className="mt-2 text-[0.62rem] text-indigo-200/55 leading-relaxed">
+                Every message uses this model.
+              </p>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -324,7 +431,7 @@ export function ComplexityTiersEditor({
                 }}
                 maxHeightClass={isPage ? "max-h-[min(28rem,50vh)]" : "max-h-72"}
                 selectedBadgeLabel="In use"
-                emptyLabel="No models in menus yet. Test one in Settings → Models."
+                emptyLabel={emptyPickerLabel}
               />
             </div>
           )}
@@ -338,6 +445,7 @@ export function ComplexityTiersEditor({
           hasOverride={Boolean(modeModelOverrides[openPicker] && isChatUsableModelId(modeModelOverrides[openPicker]))}
           labelFor={labelFor}
           providerFor={providerFor}
+          emptyPickerLabel={emptyPickerLabel}
           models={pickerModels}
           query={modelQuery}
           onQueryChange={setModelQuery}
@@ -369,7 +477,8 @@ export function ComplexityTiersEditor({
                 usage={usageCount?.(tier) ?? 0}
                 labelFor={labelFor}
                 providerFor={providerFor}
-                status={tierStatus(displayModelFor(tier))}
+                status={rowStatus(displayModelFor(tier))}
+                note={tierNote(tier)}
                 catalogPending={catalogPending}
                 onToggle={() => setOpenPicker(tier)}
               />
@@ -381,6 +490,7 @@ export function ComplexityTiersEditor({
               displayModelId={displayModelFor(openPicker)}
               hasOverride={Boolean(modeModelOverrides[openPicker] && isChatUsableModelId(modeModelOverrides[openPicker]))}
               labelFor={labelFor}
+              emptyPickerLabel={emptyPickerLabel}
               models={pickerModels}
               query={modelQuery}
               onQueryChange={setModelQuery}
@@ -408,7 +518,8 @@ export function ComplexityTiersEditor({
               usage={usageCount?.(tier) ?? 0}
               labelFor={labelFor}
               providerFor={providerFor}
-              status={tierStatus(displayModelFor(tier))}
+              status={rowStatus(displayModelFor(tier))}
+                note={tierNote(tier)}
                 catalogPending={catalogPending}
               onToggle={() => setOpenPicker(tier)}
             />
@@ -443,6 +554,7 @@ function TierRow({
   labelFor,
   providerFor,
   status,
+  note,
   catalogPending,
   onToggle,
 }: {
@@ -457,6 +569,7 @@ function TierRow({
   labelFor: (id: string) => string;
   providerFor: (id: string) => ModelProviderId | null;
   status: ModelSelectionStatus;
+  note: string | null;
   catalogPending: boolean;
   onToggle: () => void;
 }) {
@@ -468,6 +581,7 @@ function TierRow({
       onClick={onToggle}
       title={isPickerOpen ? `Choosing model for ${tier}` : `Change model for ${tier}`}
       aria-pressed={isPickerOpen}
+      aria-describedby={note ? `tier-note-${variant}-${tier}` : undefined}
       aria-label={
         isPickerOpen
           ? `Choosing model for ${tier}`
@@ -477,7 +591,7 @@ function TierRow({
       }
       className={cn(
         "w-full text-left rounded-lg group cursor-pointer transition-all duration-150",
-        isPage ? "px-3 py-2.5 border" : "flex items-center justify-between gap-2 px-2 py-1.5 -mx-0.5",
+        isPage ? "px-3 py-2.5 border" : "flex flex-wrap items-center justify-between gap-x-2 px-2 py-1.5 -mx-0.5",
         isPage
           ? isPickerOpen
             ? "border-indigo-400/40 bg-indigo-500/12 ring-1 ring-indigo-400/25"
@@ -568,6 +682,14 @@ function TierRow({
           )}
         </div>
       </div>
+      {note && (
+        <span
+          id={`tier-note-${variant}-${tier}`}
+          className="mt-1 block w-full text-[0.65rem] leading-snug text-amber-200 break-words"
+        >
+          {note}
+        </span>
+      )}
     </button>
   );
 }
@@ -578,6 +700,7 @@ function RailPicker({
   hasOverride,
   labelFor,
   providerFor,
+  emptyPickerLabel,
   models,
   query,
   onQueryChange,
@@ -593,6 +716,7 @@ function RailPicker({
   hasOverride: boolean;
   labelFor: (id: string) => string;
   providerFor: (id: string) => ModelProviderId | null;
+  emptyPickerLabel: string;
   models: CatalogModel[];
   query: string;
   onQueryChange: (next: string) => void;
@@ -659,7 +783,7 @@ function RailPicker({
           onProviderFilterChange={onProviderFilterChange}
           maxHeightClass="max-h-72"
           selectedBadgeLabel="Using"
-          emptyLabel="No models in menus yet. Test one in Settings → Models."
+          emptyLabel={emptyPickerLabel}
           onSelect={opt => {
             if (!isChatUsableModelId(opt.id) || !isAssignablePickerModel(opt)) return;
             onSelect(opt.id);
@@ -697,6 +821,7 @@ function PagePicker({
   displayModelId,
   hasOverride,
   labelFor,
+  emptyPickerLabel,
   models,
   query,
   onQueryChange,
@@ -709,6 +834,7 @@ function PagePicker({
   displayModelId: string;
   hasOverride: boolean;
   labelFor: (id: string) => string;
+  emptyPickerLabel: string;
   models: CatalogModel[];
   query: string;
   onQueryChange: (next: string) => void;
@@ -751,7 +877,7 @@ function PagePicker({
         onProviderFilterChange={onProviderFilterChange}
         maxHeightClass="max-h-[min(32rem,55vh)]"
         selectedBadgeLabel="Using"
-        emptyLabel="No models in menus yet. Test one in Settings → Models."
+        emptyLabel={emptyPickerLabel}
         onSelect={opt => {
           if (!isChatUsableModelId(opt.id) || !isAssignablePickerModel(opt)) return;
           onSelect(opt.id);
